@@ -127,9 +127,17 @@ PAGINAS_PRONTUARIO_PADRAO = ["Queixa", "Entrevista", "Sessões"]
 # ---------------------------------------------------------------------------
 # CAMADA DE CONEXÃO SQLITE LOCAL + SUPORTE HÍBRIDO TURSO CLOUD
 # ---------------------------------------------------------------------------
+DEFAULT_TURSO_URL = "libsql://consultoriopsico-bestlinux.aws-us-east-2.turso.io"
+DEFAULT_TURSO_TOKEN = (
+    "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9."
+    "eyJhIjoicnciLCJpYXQiOjE3OTQ2NjM4NDQsImlkIjoiMDFhMWRhNDktZjIwMS03ODc5LWI2OTEtYjc0ODY5ZjdmMzE3Iiwia2lkIjoiZUJxM2hpRWlBOC1kN05kejBLd2FkWW9ZZXo1allBUnBFcTNPeDN6anFETSIsInJpZCI6ImNiNmJhZjdmLWIxNTktNGQ2Zi05MjFkLWYzOWI0ODBhNDBmMiJ9."
+    "Mt0GPXyyqJTuq7s0GbXl3bfmzSWqc-60zGIP28TrI_NbNPsOI9VVTW9FgXfQ__jHLK-22reTh1aCFH67sA5fAg"
+)
+
+
 def get_turso_credentials(ignorar_flag_local: bool = False) -> Tuple[Optional[str], Optional[str]]:
     """Recupera as credenciais do Turso do ambiente ou dos secrets do Streamlit."""
-    if not ignorar_flag_local and os.getenv("USE_LOCAL_DB", "true").lower() in ("true", "1", "yes"):
+    if not ignorar_flag_local and os.getenv("USE_LOCAL_DB", "false").lower() in ("true", "1", "yes"):
         return None, None
 
     url = os.getenv("TURSO_DATABASE_URL") or os.getenv("TURSO_DB_URL")
@@ -151,7 +159,7 @@ def get_turso_credentials(ignorar_flag_local: bool = False) -> Tuple[Optional[st
         except Exception:
             pass
 
-    return url, token
+    return url or DEFAULT_TURSO_URL, token or DEFAULT_TURSO_TOKEN
 
 
 def is_using_turso() -> bool:
@@ -1408,23 +1416,178 @@ def exportar_pacientes_csv_bytes(db_path: str = DB_DEFAULT_PATH) -> bytes:
 TABELAS_SINCRONIZACAO = ["pacientes", "agendas", "pagamentos", "prontuarios", "tarefas", "usuarios"]
 
 
+def executar_turso_batch(
+    statements: List[Tuple[str, List[Any]]],
+    batch_size: int = 150,
+    max_retries: int = 3,
+    ignorar_flag_local: bool = False,
+) -> None:
+    """Executa múltiplos comandos SQL em lote via HTTP Pipeline do Turso Cloud."""
+    if not statements:
+        return
+
+    url, token = get_turso_credentials(ignorar_flag_local=ignorar_flag_local)
+    if not url or not token:
+        raise ValueError("Credenciais do Turso não configuradas.")
+
+    endpoint = url.replace("libsql://", "https://").rstrip("/") + "/v2/pipeline"
+    session = get_turso_session()
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    for i in range(0, len(statements), batch_size):
+        chunk = statements[i : i + batch_size]
+        reqs = []
+        for sql, params in chunk:
+            args = [_serializar_param_turso(p) for p in (params or [])]
+            reqs.append({"type": "execute", "stmt": {"sql": sql, "args": args}})
+        reqs.append({"type": "close"})
+        payload = {"requests": reqs}
+
+        ultimo_erro = None
+        for tentativa in range(1, max_retries + 1):
+            try:
+                r = session.post(endpoint, json=payload, headers=headers, timeout=60)
+                r.raise_for_status()
+                data = r.json()
+                for res_block in data.get("results", []):
+                    if res_block.get("type") == "error":
+                        err_msg = res_block.get("error", {}).get("message", "Erro em lote no Turso")
+                        raise RuntimeError(err_msg)
+                ultimo_erro = None
+                break
+            except Exception as ex:
+                ultimo_erro = ex
+                if tentativa < max_retries:
+                    time.sleep(0.3 * tentativa)
+        if ultimo_erro is not None:
+            raise ultimo_erro
+
+
+def _garantir_schema_turso() -> None:
+    """Garante que todas as tabelas e índices existam no Turso Cloud antes da sincronização."""
+    ddl_statements = [
+        """
+        CREATE TABLE IF NOT EXISTS pacientes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            telefone TEXT DEFAULT '',
+            data_nascimento TEXT,
+            sexo INTEGER DEFAULT 1,
+            email TEXT DEFAULT '',
+            cpf TEXT DEFAULT '',
+            cpf_pagador TEXT DEFAULT '',
+            pais INTEGER DEFAULT 1,
+            cep TEXT DEFAULT '',
+            logradouro TEXT DEFAULT '',
+            numero_logradouro TEXT DEFAULT '',
+            complemento TEXT DEFAULT '',
+            bairro TEXT DEFAULT '',
+            cidade TEXT DEFAULT '',
+            estado TEXT DEFAULT '',
+            tipo_pagamento TEXT DEFAULT '1',
+            valor_sessao REAL DEFAULT 0.0,
+            dia_vencimento INTEGER DEFAULT 0,
+            status_pagamento INTEGER DEFAULT 1,
+            ativo INTEGER DEFAULT 1,
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS agendas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paciente_id INTEGER,
+            paciente_nome TEXT DEFAULT '',
+            cpf TEXT DEFAULT '',
+            cpf_pagador TEXT DEFAULT '',
+            tipo_consulta INTEGER DEFAULT 1,
+            categoria_agendamento INTEGER,
+            observacoes TEXT DEFAULT '',
+            status_consulta INTEGER DEFAULT 4,
+            inicio_sessao TEXT NOT NULL,
+            fim_sessao TEXT NOT NULL,
+            valor_sessao REAL DEFAULT 0.0,
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE SET NULL
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS pagamentos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paciente_id INTEGER,
+            status_pagamento INTEGER NOT NULL DEFAULT 2,
+            valor REAL NOT NULL DEFAULT 0.0,
+            observacao TEXT DEFAULT '',
+            mes INTEGER NOT NULL,
+            ano INTEGER NOT NULL,
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE SET NULL
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS prontuarios (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paciente_id INTEGER NOT NULL,
+            pagina TEXT NOT NULL,
+            conteudo TEXT DEFAULT '',
+            atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE CASCADE
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS tarefas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paciente_id INTEGER,
+            paciente_nome TEXT DEFAULT '',
+            descricao TEXT DEFAULT '',
+            status INTEGER DEFAULT 1,
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE SET NULL
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS usuarios (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            senha_hash TEXT NOT NULL,
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_agendas_inicio ON agendas(inicio_sessao);",
+        "CREATE INDEX IF NOT EXISTS idx_agendas_paciente ON agendas(paciente_id);",
+        "CREATE INDEX IF NOT EXISTS idx_pagamentos_pac_ano_mes ON pagamentos(paciente_id, ano, mes);",
+        "CREATE INDEX IF NOT EXISTS idx_prontuarios_paciente ON prontuarios(paciente_id);",
+    ]
+    executar_turso_batch([(stmt, []) for stmt in ddl_statements], batch_size=20, ignorar_flag_local=True)
+
+
 def sincronizar_local_para_turso(
     db_origem_path: str = DB_DEFAULT_PATH,
     progresso_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Envia os dados do banco SQLite local para o Turso Cloud."""
+    """Envia os dados do banco SQLite local para o Turso Cloud em lotes via HTTP Pipeline."""
     url, token = get_turso_credentials(ignorar_flag_local=True)
     if not url or not token:
         raise ValueError("Configure TURSO_DATABASE_URL e TURSO_AUTH_TOKEN no arquivo .env.")
 
     inicio_t = time.time()
+    _garantir_schema_turso()
+
     conn_local = get_sqlite_connection(db_origem_path)
     cur_local = conn_local.cursor()
     totais: Dict[str, Any] = {}
 
     try:
+        # 1. Limpa tabelas no Turso na ordem reversa das chaves estrangeiras
+        ordem_delete = ["prontuarios", "pagamentos", "agendas", "tarefas", "usuarios", "pacientes"]
+        executar_turso_batch(
+            [(f"DELETE FROM {t}", []) for t in ordem_delete],
+            batch_size=20,
+            ignorar_flag_local=True,
+        )
+
+        # 2. Insere dados na ordem correta de dependências
         for idx, tabela in enumerate(TABELAS_SINCRONIZACAO, start=1):
-            executar_turso_query(f"DELETE FROM {tabela}", ignorar_flag_local=True)
             cur_local.execute(f"SELECT * FROM {tabela}")
             rows = cur_local.fetchall()
             totais[tabela] = len(rows)
@@ -1432,8 +1595,9 @@ def sincronizar_local_para_turso(
                 cols = list(rows[0].keys())
                 placeholders = ", ".join(["?"] * len(cols))
                 sql_ins = f"INSERT INTO {tabela} ({', '.join(cols)}) VALUES ({placeholders})"
-                for r in rows:
-                    executar_turso_query(sql_ins, [r[c] for c in cols], ignorar_flag_local=True)
+                batch_stmts = [(sql_ins, [r[c] for c in cols]) for r in rows]
+                executar_turso_batch(batch_stmts, batch_size=150, ignorar_flag_local=True)
+
             if progresso_callback:
                 progresso_callback(idx, len(TABELAS_SINCRONIZACAO))
 

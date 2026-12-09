@@ -46,12 +46,20 @@ PAIS_MAP = {
 
 TIPO_PAGAMENTO_MAP = {
     1: "Mensal",
-    2: "Avulso",
-    3: "Semanal",
+    2: "Por sessão",
+    3: "Por sessão",
     "1": "Mensal",
-    "2": "Avulso",
-    "3": "Semanal",
+    "2": "Por sessão",
+    "3": "Por sessão",
 }
+
+
+def normalizar_forma_pagamento(valor: Any) -> str:
+    """Normaliza a forma de pagamento para '1' (Mensal) ou '2' (Por sessão)."""
+    s = str(valor or "1").strip().lower()
+    if s in ("2", "3", "por sessão", "por sessao", "avulso", "semanal"):
+        return "2"
+    return "1"
 
 ATIVO_MAP = {
     1: "Ativo",
@@ -440,6 +448,7 @@ def init_db(db_path: str = DB_DEFAULT_PATH, force: bool = False) -> None:
             observacao TEXT DEFAULT '',
             mes INTEGER NOT NULL,
             ano INTEGER NOT NULL,
+            forma_pagamento TEXT DEFAULT '',
             criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE SET NULL
         );
@@ -482,6 +491,15 @@ def init_db(db_path: str = DB_DEFAULT_PATH, force: bool = False) -> None:
 
     for stmt in ddl_statements:
         executar_sql(stmt, db_path=db_path)
+
+    # Migração segura: garante coluna forma_pagamento na tabela pagamentos
+    try:
+        res_cols_pg = executar_sql("PRAGMA table_info(pagamentos)", db_path=db_path)
+        cols_pg = {str(r["name"]).lower() for r in res_cols_pg.rows}
+        if "forma_pagamento" not in cols_pg:
+            executar_sql("ALTER TABLE pagamentos ADD COLUMN forma_pagamento TEXT DEFAULT ''", db_path=db_path)
+    except Exception:
+        pass
 
     # Garante usuário padrão da Dra. Aparecida cadastrado na tabela usuarios
     senha_hash_padrao = hashlib.sha256("200314Amor@".encode("utf-8")).hexdigest()
@@ -642,7 +660,7 @@ def criar_paciente(dados: Dict[str, Any], db_path: str = DB_DEFAULT_PATH) -> int
     """
     tipo_pag = str(dados.get("tipo_pagamento", "1") or "1")
     dia_venc = int(dados.get("dia_vencimento") or 0)
-    if tipo_pag == "3":
+    if tipo_pag in ("2", "3"):
         dia_venc = 0
 
     nome = (dados.get("nome") or "").strip()
@@ -697,7 +715,7 @@ def atualizar_paciente(paciente_id: int, dados: Dict[str, Any], db_path: str = D
     """
     tipo_pag = str(dados.get("tipo_pagamento", "1") or "1")
     dia_venc = int(dados.get("dia_vencimento") or 0)
-    if tipo_pag == "3":
+    if tipo_pag in ("2", "3"):
         dia_venc = 0
 
     nome = (dados.get("nome") or "").strip()
@@ -998,6 +1016,8 @@ def atualizar_agendamento(agendamento_id: int, dados: Dict[str, Any], db_path: s
         and tipo_consulta not in (3, 4)
         and status_anterior not in (1, 2)
     ):
+        pac = obter_paciente_por_id(int(paciente_id), db_path=db_path)
+        forma_pag = normalizar_forma_pagamento(pac.get("tipo_pagamento") if pac else "1")
         status_label = "Atendido" if status_consulta == 1 else "Faltou"
         obs_auto = f"Sessão de {dt_inicio.strftime('%d/%m/%Y %H:%M')} ({status_label})"
         pagamento_gerado_id = criar_pagamento(
@@ -1008,13 +1028,13 @@ def atualizar_agendamento(agendamento_id: int, dados: Dict[str, Any], db_path: s
                 "mes": dt_inicio.month,
                 "ano": dt_inicio.year,
                 "observacao": obs_auto,
+                "forma_pagamento": forma_pag,
             },
             db_path=db_path,
         )
 
-        # Se paciente for Semanal (TipoPagamento == '3'), atualiza DiaVencimento para o dia da sessão
-        pac = obter_paciente_por_id(int(paciente_id), db_path=db_path)
-        if pac and str(pac.get("tipo_pagamento")) == "3":
+        # Se paciente for Por sessão (TipoPagamento == '2' ou '3'), atualiza DiaVencimento para o dia da sessão
+        if pac and str(pac.get("tipo_pagamento")) in ("2", "3"):
             executar_sql(
                 "UPDATE pacientes SET dia_vencimento = ? WHERE id = ?",
                 [dt_inicio.day, int(paciente_id)],
@@ -1105,10 +1125,13 @@ def listar_agendamentos(
 # PAGAMENTOS (CRUD + FILTROS POR PACIENTE/MÊS/ANO + TOTAIS)
 # ---------------------------------------------------------------------------
 def criar_pagamento(dados: Dict[str, Any], db_path: str = DB_DEFAULT_PATH) -> int:
+    forma_pag = str(dados.get("forma_pagamento") or "").strip()
+    if forma_pag:
+        forma_pag = normalizar_forma_pagamento(forma_pag)
     res = executar_sql(
         """
-        INSERT INTO pagamentos (paciente_id, status_pagamento, valor, observacao, mes, ano)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO pagamentos (paciente_id, status_pagamento, valor, observacao, mes, ano, forma_pagamento)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         [
             int(dados["paciente_id"]) if dados.get("paciente_id") else None,
@@ -1117,6 +1140,7 @@ def criar_pagamento(dados: Dict[str, Any], db_path: str = DB_DEFAULT_PATH) -> in
             (dados.get("observacao") or "").strip(),
             int(dados.get("mes") or datetime.now().month),
             int(dados.get("ano") or datetime.now().year),
+            forma_pag,
         ],
         db_path=db_path,
     )
@@ -1124,6 +1148,9 @@ def criar_pagamento(dados: Dict[str, Any], db_path: str = DB_DEFAULT_PATH) -> in
 
 
 def atualizar_pagamento(pagamento_id: int, dados: Dict[str, Any], db_path: str = DB_DEFAULT_PATH) -> bool:
+    forma_pag = str(dados.get("forma_pagamento") or "").strip()
+    if forma_pag:
+        forma_pag = normalizar_forma_pagamento(forma_pag)
     executar_sql(
         """
         UPDATE pagamentos SET
@@ -1132,7 +1159,8 @@ def atualizar_pagamento(pagamento_id: int, dados: Dict[str, Any], db_path: str =
             valor = ?,
             observacao = ?,
             mes = ?,
-            ano = ?
+            ano = ?,
+            forma_pagamento = ?
         WHERE id = ?
         """,
         [
@@ -1142,6 +1170,7 @@ def atualizar_pagamento(pagamento_id: int, dados: Dict[str, Any], db_path: str =
             (dados.get("observacao") or "").strip(),
             int(dados.get("mes") or datetime.now().month),
             int(dados.get("ano") or datetime.now().year),
+            forma_pag,
             int(pagamento_id),
         ],
         db_path=db_path,
@@ -1159,6 +1188,7 @@ def listar_pagamentos(
     mes: Optional[int] = None,
     ano: Optional[int] = None,
     status_pagamento: Optional[int] = None,
+    forma_pagamento: Optional[str] = None,
     db_path: str = DB_DEFAULT_PATH,
 ) -> List[Dict[str, Any]]:
     """
@@ -1174,6 +1204,7 @@ def listar_pagamentos(
         pg.observacao,
         pg.mes,
         pg.ano,
+        COALESCE(NULLIF(pg.forma_pagamento, ''), p.tipo_pagamento, '1') AS forma_pagamento,
         pg.criado_em,
         p.nome AS paciente_nome,
         p.tipo_pagamento AS paciente_tipo_pagamento,
@@ -1201,6 +1232,13 @@ def listar_pagamentos(
     if status_pagamento is not None and int(status_pagamento) in (1, 2):
         sql += " AND pg.status_pagamento = ?"
         params.append(int(status_pagamento))
+
+    if forma_pagamento is not None and str(forma_pagamento).strip() in ("1", "2", "3"):
+        fp_norm = normalizar_forma_pagamento(forma_pagamento)
+        if fp_norm == "1":
+            sql += " AND COALESCE(NULLIF(pg.forma_pagamento, ''), p.tipo_pagamento, '1') = '1'"
+        else:
+            sql += " AND COALESCE(NULLIF(pg.forma_pagamento, ''), p.tipo_pagamento, '1') IN ('2', '3')"
 
     sql += " ORDER BY pg.ano DESC, pg.mes DESC, p.nome COLLATE NOCASE ASC, pg.id DESC"
     res = executar_sql(sql, params, db_path=db_path)
@@ -1519,6 +1557,7 @@ def _garantir_schema_turso() -> None:
             observacao TEXT DEFAULT '',
             mes INTEGER NOT NULL,
             ano INTEGER NOT NULL,
+            forma_pagamento TEXT DEFAULT '',
             criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE SET NULL
         );

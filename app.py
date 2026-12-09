@@ -74,6 +74,12 @@ st.markdown(
     .ag-card-pendente { background: rgba(255, 99, 71, 0.78); }
     .ag-card-pessoal { background: rgb(0, 24, 117); }
     .ag-card-aniversario { background: rgba(219, 39, 119, 0.85); }
+    .ag-card-livre {
+        background: rgba(16, 185, 129, 0.14);
+        border: 1px dashed rgba(16, 185, 129, 0.65);
+        border-left: 4px solid #10b981;
+        color: #a7f3d0;
+    }
 
     /* Rodapé fixo institucional */
     .rodape-institucional {
@@ -94,10 +100,11 @@ st.markdown(
 # ---------------------------------------------------------------------------
 auth.verificar_autenticacao()
 
-# Inicializa o banco de dados na primeira execução da sessão
-if "db_inicializado" not in st.session_state:
+# Inicializa o banco de dados na primeira execução da sessão (e aplica migrações)
+if "db_migrado_v2" not in st.session_state:
     database.init_db()
     st.session_state["db_inicializado"] = True
+    st.session_state["db_migrado_v2"] = True
 
 # Sincroniza página atual com query_params (como no HqCatalog)
 if "pagina_atual" not in st.session_state:
@@ -196,6 +203,34 @@ def icone_agendamento(ag: Dict[str, Any]) -> str:
     elif st_cons == 3:
         return "⚠️"
     return "🗓️"
+
+
+def calcular_horarios_livres(
+    dia: date,
+    ags_dia: List[Dict[str, Any]],
+    hora_inicio: int = 8,
+    hora_fim: int = 21,
+) -> List[dt_time]:
+    """Retorna os horários cheios (blocos de 1h) livres no dia, ignorando aniversários e consultas desmarcadas."""
+    ocupados = []
+    for ag in ags_dia:
+        if ag.get("tipo_consulta") == 4:
+            continue
+        if ag.get("paciente_id") and int(ag.get("status_consulta") or 4) == 3:
+            continue
+        dt_i = database._parse_dt(ag.get("inicio_sessao"))
+        dt_f = database._parse_dt(ag.get("fim_sessao"))
+        if dt_f <= dt_i:
+            dt_f = dt_i + timedelta(hours=1)
+        ocupados.append((dt_i, dt_f))
+
+    livres: List[dt_time] = []
+    for h in range(hora_inicio, hora_fim + 1):
+        slot_ini = datetime.combine(dia, dt_time(h, 0))
+        slot_fim = slot_ini + timedelta(hours=1)
+        if not any(ag_i < slot_fim and ag_f > slot_ini for ag_i, ag_f in ocupados):
+            livres.append(dt_time(h, 0))
+    return livres
 
 
 # ---------------------------------------------------------------------------
@@ -772,13 +807,11 @@ def modal_formulario_paciente(paciente_id: Optional[int] = None):
     with tab_fin:
         cf1, cf2, cf3 = st.columns(3)
         with cf1:
-            tp_atual = str(pac.get("tipo_pagamento") or "1")
-            if tp_atual not in ("1", "2", "3"):
-                tp_atual = "1"
+            tp_atual = database.normalizar_forma_pagamento(pac.get("tipo_pagamento") or "1")
             tipo_pagamento = st.selectbox(
-                "💳 Tipo de Pagamento:",
-                options=["1", "2", "3"],
-                index=["1", "2", "3"].index(tp_atual),
+                "💳 Forma de Pagamento:",
+                options=["1", "2"],
+                index=["1", "2"].index(tp_atual),
                 format_func=lambda x: database.TIPO_PAGAMENTO_MAP[x],
                 key=f"{prefix}_tp_pag",
             )
@@ -792,8 +825,8 @@ def modal_formulario_paciente(paciente_id: Optional[int] = None):
                 key=f"{prefix}_val_sessao",
             )
         with cf3:
-            # Regra do PacienteForm.razor: Dia de Vencimento oculto quando Semanal ("3")
-            if tipo_pagamento != "3":
+            # Dia de Vencimento oculto quando Por sessão ("2")
+            if tipo_pagamento != "2":
                 dia_vencimento = st.number_input(
                     "📆 Dia de Vencimento:",
                     min_value=0,
@@ -803,7 +836,7 @@ def modal_formulario_paciente(paciente_id: Optional[int] = None):
                     key=f"{prefix}_dia_venc",
                 )
             else:
-                st.info("ℹ️ Pagamento Semanal: o dia de vencimento é atualizado pela data da sessão.")
+                st.info("ℹ️ Pagamento Por sessão: o dia de vencimento é atualizado pela data da sessão.")
                 dia_vencimento = 0
 
         ativo_atual = int(pac.get("ativo") or 1)
@@ -842,7 +875,7 @@ def modal_formulario_paciente(paciente_id: Optional[int] = None):
                     "complemento": complemento.strip(),
                     "tipo_pagamento": tipo_pagamento,
                     "valor_sessao": valor_sessao,
-                    "dia_vencimento": dia_vencimento if tipo_pagamento != "3" else 0,
+                    "dia_vencimento": dia_vencimento if tipo_pagamento != "2" else 0,
                     "ativo": ativo,
                 }
                 if modo_edicao:
@@ -891,15 +924,33 @@ def modal_formulario_pagamento(pagamento: Optional[Dict[str, Any]] = None):
     )
     pac_obj = mapa_pac[pac_id_sel]
 
-    status_atual = int(pagamento.get("status_pagamento") or 1) if modo_edicao else 1
-    status_pag = st.radio(
-        "📌 Status do Pagamento:",
-        options=[1, 2],
-        index=0 if status_atual == 1 else 1,
-        format_func=lambda s: "✅ Pago" if s == 1 else "🔴 Aberto",
-        horizontal=True,
-        key=f"dlg_pag_status_{pagamento['id'] if modo_edicao else 'novo'}",
-    )
+    cs1, cs2 = st.columns(2)
+    with cs1:
+        status_atual = int(pagamento.get("status_pagamento") or 1) if modo_edicao else 1
+        status_pag = st.radio(
+            "📌 Status do Pagamento:",
+            options=[1, 2],
+            index=0 if status_atual == 1 else 1,
+            format_func=lambda s: "✅ Pago" if s == 1 else "🔴 Aberto",
+            horizontal=True,
+            key=f"dlg_pag_status_{pagamento['id'] if modo_edicao else 'novo'}",
+        )
+    with cs2:
+        fp_default = (
+            database.normalizar_forma_pagamento(
+                pagamento.get("forma_pagamento") or pagamento.get("paciente_tipo_pagamento") or "1"
+            )
+            if modo_edicao
+            else database.normalizar_forma_pagamento(pac_obj.get("tipo_pagamento") or "1")
+        )
+        forma_pag_sel = st.radio(
+            "💳 Forma de Pagamento:",
+            options=["1", "2"],
+            index=0 if fp_default == "1" else 1,
+            format_func=lambda f: database.TIPO_PAGAMENTO_MAP[f],
+            horizontal=True,
+            key=f"dlg_pag_forma_{pagamento['id'] if modo_edicao else f'novo_{pac_id_sel}'}",
+        )
 
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -945,6 +996,7 @@ def modal_formulario_pagamento(pagamento: Optional[Dict[str, Any]] = None):
             dados_pg = {
                 "paciente_id": pac_id_sel,
                 "status_pagamento": status_pag,
+                "forma_pagamento": forma_pag_sel,
                 "mes": mes_sel,
                 "ano": int(ano_sel),
                 "valor": valor_sel,
@@ -1225,6 +1277,46 @@ if pag_atual == "alertas":
 elif pag_atual == "agendas":
     if "agenda_data_ref" not in st.session_state:
         st.session_state["agenda_data_ref"] = date.today()
+    if "agenda_modo_visao" not in st.session_state:
+        st.session_state["agenda_modo_visao"] = "Semana"
+
+    def _deslocar_ano(d: date, delta_anos: int) -> date:
+        novo_ano = d.year + delta_anos
+        ultimo_dia_mes = calendar.monthrange(novo_ano, d.month)[1]
+        return date(novo_ano, d.month, min(d.day, ultimo_dia_mes))
+
+    def _ag_ir_anterior() -> None:
+        d_atual = st.session_state.get("agenda_data_ref") or date.today()
+        visao = st.session_state.get("agenda_modo_visao") or "Semana"
+        if visao == "Dia":
+            st.session_state["agenda_data_ref"] = d_atual - timedelta(days=1)
+        elif visao == "Semana":
+            st.session_state["agenda_data_ref"] = d_atual - timedelta(days=7)
+        elif visao == "Mês":
+            primeiro = d_atual.replace(day=1)
+            st.session_state["agenda_data_ref"] = (primeiro - timedelta(days=1)).replace(day=1)
+        else:
+            st.session_state["agenda_data_ref"] = _deslocar_ano(d_atual, -1)
+
+    def _ag_ir_hoje() -> None:
+        st.session_state["agenda_data_ref"] = date.today()
+
+    def _ag_ir_proximo() -> None:
+        d_atual = st.session_state.get("agenda_data_ref") or date.today()
+        visao = st.session_state.get("agenda_modo_visao") or "Semana"
+        if visao == "Dia":
+            st.session_state["agenda_data_ref"] = d_atual + timedelta(days=1)
+        elif visao == "Semana":
+            st.session_state["agenda_data_ref"] = d_atual + timedelta(days=7)
+        elif visao == "Mês":
+            ultimo_dia = calendar.monthrange(d_atual.year, d_atual.month)[1]
+            st.session_state["agenda_data_ref"] = d_atual.replace(day=ultimo_dia) + timedelta(days=1)
+        else:
+            st.session_state["agenda_data_ref"] = _deslocar_ano(d_atual, 1)
+
+    def _ag_abrir_mes(ano_alvo: int, mes_alvo: int) -> None:
+        st.session_state["agenda_data_ref"] = date(ano_alvo, mes_alvo, 1)
+        st.session_state["agenda_modo_visao"] = "Mês"
 
     col_t, col_btn_novo, col_btn_whereby = st.columns([2.6, 1.2, 1.2])
     with col_t:
@@ -1247,6 +1339,7 @@ elif pag_atual == "agendas":
             <span class="badge-status badge-amarelo">⚠️ Desmarcado</span>
             <span class="badge-status badge-azul">📌 Pessoal</span>
             <span class="badge-status badge-rosa">🎂 Aniversário</span>
+            <span class="badge-status" style="background:rgba(16,185,129,0.25); border:1px dashed #10b981; color:#a7f3d0;">🟢 Horário Livre</span>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1254,58 +1347,31 @@ elif pag_atual == "agendas":
 
     # Barra de controles do Calendário (Dia, Semana, Mês, Ano)
     with st.container(border=True):
-        cc1, cc2, cc3, cc4, cc5, cc6 = st.columns([1.8, 0.7, 0.7, 0.7, 1.3, 1.2])
+        cc1, cc2, cc3, cc4, cc5, cc6, cc7 = st.columns([1.8, 0.75, 0.65, 0.75, 1.15, 1.0, 1.0])
         with cc1:
             modo_visao = st.segmented_control(
                 "Visualização:",
                 options=["Semana", "Dia", "Mês", "Ano"],
-                default="Semana",
                 label_visibility="collapsed",
                 key="agenda_modo_visao",
             ) or "Semana"
         with cc2:
-            if st.button("◀ Anterior", use_container_width=True, key="ag_nav_prev"):
-                d_atual = st.session_state["agenda_data_ref"]
-                if modo_visao == "Dia":
-                    st.session_state["agenda_data_ref"] = d_atual - timedelta(days=1)
-                elif modo_visao == "Semana":
-                    st.session_state["agenda_data_ref"] = d_atual - timedelta(days=7)
-                elif modo_visao == "Mês":
-                    primeiro = d_atual.replace(day=1)
-                    st.session_state["agenda_data_ref"] = (primeiro - timedelta(days=1)).replace(day=1)
-                else:
-                    st.session_state["agenda_data_ref"] = d_atual.replace(year=d_atual.year - 1)
-                st.rerun()
+            st.button("◀ Anterior", use_container_width=True, key="ag_nav_prev", on_click=_ag_ir_anterior)
         with cc3:
-            if st.button("📍 Hoje", use_container_width=True, key="ag_nav_today"):
-                st.session_state["agenda_data_ref"] = date.today()
-                st.rerun()
+            st.button("📍 Hoje", use_container_width=True, key="ag_nav_today", on_click=_ag_ir_hoje)
         with cc4:
-            if st.button("Próximo ▶", use_container_width=True, key="ag_nav_next"):
-                d_atual = st.session_state["agenda_data_ref"]
-                if modo_visao == "Dia":
-                    st.session_state["agenda_data_ref"] = d_atual + timedelta(days=1)
-                elif modo_visao == "Semana":
-                    st.session_state["agenda_data_ref"] = d_atual + timedelta(days=7)
-                elif modo_visao == "Mês":
-                    ultimo_dia = calendar.monthrange(d_atual.year, d_atual.month)[1]
-                    st.session_state["agenda_data_ref"] = d_atual.replace(day=ultimo_dia) + timedelta(days=1)
-                else:
-                    st.session_state["agenda_data_ref"] = d_atual.replace(year=d_atual.year + 1)
-                st.rerun()
+            st.button("Próximo ▶", use_container_width=True, key="ag_nav_next", on_click=_ag_ir_proximo)
         with cc5:
-            nova_dt_ref = st.date_input(
+            st.date_input(
                 "Data de referência:",
-                value=st.session_state["agenda_data_ref"],
                 format="DD/MM/YYYY",
                 label_visibility="collapsed",
-                key="ag_date_picker_ref",
+                key="agenda_data_ref",
             )
-            if nova_dt_ref != st.session_state["agenda_data_ref"]:
-                st.session_state["agenda_data_ref"] = nova_dt_ref
-                st.rerun()
         with cc6:
-            exibir_aniv = st.checkbox("🎂 Mostrar Aniversários", value=True, key="ag_chk_aniv")
+            exibir_livres = st.checkbox("🟢 Horários Livres", value=True, key="ag_chk_livres")
+        with cc7:
+            exibir_aniv = st.checkbox("🎂 Aniversários", value=True, key="ag_chk_aniv")
 
     dt_ref: date = st.session_state["agenda_data_ref"]
     DIAS_SEMANA_PT = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
@@ -1341,7 +1407,7 @@ elif pag_atual == "agendas":
                         modal_incluir_agendamento(data_padrao=dia_corr)
 
                     if not ags_dia:
-                        st.caption("Livre")
+                        st.caption("Sem agendamentos")
                     else:
                         for ag in ags_dia:
                             hr_i = str(ag.get("inicio_sessao", ""))[11:16]
@@ -1382,6 +1448,28 @@ elif pag_atual == "agendas":
                             ):
                                 modal_editar_agendamento(int(ag["id"]))
 
+                    if exibir_livres:
+                        livres_dia = calcular_horarios_livres(dia_corr, ags_dia)
+                        if livres_dia:
+                            horas_txt = ", ".join(h.strftime("%H:%M") for h in livres_dia)
+                            st.markdown(
+                                f'<div class="ag-card ag-card-livre">'
+                                f"<strong>🟢 Livres ({len(livres_dia)})</strong><br>"
+                                f"<span style='font-size:0.75rem;'>{horas_txt}</span>"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                            with st.expander(f"Agendar livre ({len(livres_dia)})", expanded=False):
+                                for hr_l in livres_dia:
+                                    if st.button(
+                                        f"➕ {hr_l.strftime('%H:%M')}",
+                                        key=f"book_free_sem_{dia_str}_{hr_l.hour}",
+                                        use_container_width=True,
+                                    ):
+                                        modal_incluir_agendamento(data_padrao=dia_corr, hora_inicio_padrao=hr_l)
+                        else:
+                            st.caption("🔴 Agenda cheia (08h-21h)")
+
     # -----------------------------------------------------------------------
     # VISÃO 2: DIA (DayView)
     # -----------------------------------------------------------------------
@@ -1395,7 +1483,62 @@ elif pag_atual == "agendas":
         )
 
         with st.container(border=True):
-            if not ags_dia:
+            if exibir_livres:
+                livres_dia = calcular_horarios_livres(dt_ref, ags_dia)
+                st.caption(f"🟢 **{len(livres_dia)} horário(s) livre(s)** entre 08:00 e 21:00.")
+
+                # Monta linha do tempo combinando agendamentos e horários livres em ordem cronológica
+                itens_timeline: List[Dict[str, Any]] = []
+                for ag in ags_dia:
+                    dt_i = database._parse_dt(ag.get("inicio_sessao"))
+                    itens_timeline.append({"tipo": "ag", "sort_key": (dt_i.hour, dt_i.minute, 0), "ag": ag})
+                for hr_l in livres_dia:
+                    itens_timeline.append({"tipo": "livre", "sort_key": (hr_l.hour, hr_l.minute, 1), "hora": hr_l})
+                itens_timeline.sort(key=lambda x: x["sort_key"])
+
+                for item in itens_timeline:
+                    if item["tipo"] == "livre":
+                        hr_l = item["hora"]
+                        hr_f_dt = (datetime.combine(dt_ref, hr_l) + timedelta(hours=1)).time()
+                        c_card, c_info, c_act = st.columns([2.2, 2.5, 1.2])
+                        with c_card:
+                            st.markdown(
+                                f'<div class="ag-card ag-card-livre"><strong>🟢 {hr_l.strftime("%H:%M")} às {hr_f_dt.strftime("%H:%M")}</strong> — Horário Livre</div>',
+                                unsafe_allow_html=True,
+                            )
+                        with c_info:
+                            st.caption("Disponível para agendamento")
+                        with c_act:
+                            if st.button("➕ Agendar", key=f"book_free_dia_{dia_str}_{hr_l.hour}", use_container_width=True):
+                                modal_incluir_agendamento(data_padrao=dt_ref, hora_inicio_padrao=hr_l)
+                    else:
+                        ag = item["ag"]
+                        hr_i = str(ag.get("inicio_sessao", ""))[11:16]
+                        hr_f = str(ag.get("fim_sessao", ""))[11:16]
+                        icone = icone_agendamento(ag)
+                        css_cls = classe_css_agendamento(ag)
+                        c_card, c_info, c_act = st.columns([2.2, 2.5, 1.2])
+                        with c_card:
+                            st.markdown(
+                                f'<div class="{css_cls}"><strong>{icone} {hr_i} às {hr_f}</strong> — {ag.get("texto_agenda")}</div>',
+                                unsafe_allow_html=True,
+                            )
+                        with c_info:
+                            if ag.get("tipo_consulta") == 4:
+                                st.caption("🎂 Aniversário do Paciente")
+                            elif ag.get("paciente_id"):
+                                tc_lbl = database.TIPO_CONSULTA_MAP.get(ag.get("tipo_consulta"), "Online")
+                                sc_lbl = database.STATUS_CONSULTA_MAP.get(ag.get("status_consulta"), "Não atendido")
+                                st.caption(
+                                    f"**{tc_lbl}** • Status: **{sc_lbl}** • Valor: **{formatar_moeda(ag.get('valor_sessao'))}**  \n"
+                                    f"CPF: `{formatar_cpf(ag.get('cpf'))}` | CPF Pagador: `{formatar_cpf(ag.get('cpf_pagador'))}`"
+                                )
+                            else:
+                                st.caption(f"📌 Pessoal • Obs: {ag.get('observacoes') or '-'}")
+                        with c_act:
+                            if st.button("✏️ Editar / Status", key=f"ed_dia_{ag['id']}", use_container_width=True):
+                                modal_editar_agendamento(int(ag["id"]))
+            elif not ags_dia:
                 st.info("Nenhum agendamento registrado para este dia.")
             else:
                 for ag in ags_dia:
@@ -1474,6 +1617,9 @@ elif pag_atual == "agendas":
                                 modal_editar_agendamento(int(ev["id"]))
                         if len(eventos_d) > 4:
                             st.caption(f"+{len(eventos_d) - 4} mais...")
+                        if exibir_livres and d_cell.month == mes_m:
+                            qtd_livres = len(calcular_horarios_livres(d_cell, eventos_d))
+                            st.caption(f"🟢 {qtd_livres} livre(s)")
 
     # -----------------------------------------------------------------------
     # VISÃO 4: ANO (YearView)
@@ -1504,9 +1650,13 @@ elif pag_atual == "agendas":
                             f"Total: **{len(ags_m)}** | ✅ Atendidos: **{atendidos_m}** | "
                             f"🗓️ Pendentes: **{pendentes_m}** | ❌ Faltas: **{faltas_m}**"
                         )
-                        if st.button(f"Abrir {database.MESES_MAP[mes_num]}", key=f"btn_yr_m_{mes_num}", use_container_width=True):
-                            st.session_state["agenda_data_ref"] = date(ano_y, mes_num, 1)
-                            st.rerun()
+                        st.button(
+                            f"Abrir {database.MESES_MAP[mes_num]}",
+                            key=f"btn_yr_m_{mes_num}",
+                            use_container_width=True,
+                            on_click=_ag_abrir_mes,
+                            args=(ano_y, mes_num),
+                        )
 
 
 # ===========================================================================
@@ -1558,7 +1708,9 @@ elif pag_atual == "pacientes":
                         "CPF": formatar_cpf(p.get("cpf")),
                         "CPF Pagador": formatar_cpf(p.get("cpf_pagador")),
                         "Ativo": "🟢 Ativo" if int(p.get("ativo") or 1) == 1 else "🔴 Inativo",
-                        "Tipo Pagamento": database.TIPO_PAGAMENTO_MAP.get(str(p.get("tipo_pagamento") or "1"), "Mensal"),
+                        "Forma de Pagamento": database.TIPO_PAGAMENTO_MAP.get(
+                            database.normalizar_forma_pagamento(p.get("tipo_pagamento") or "1"), "Mensal"
+                        ),
                         "Valor da Sessão": formatar_moeda(p.get("valor_sessao")),
                     }
                 )
@@ -1568,32 +1720,46 @@ elif pag_atual == "pacientes":
                 df_pac,
                 use_container_width=True,
                 hide_index=True,
+                height=360,
                 on_select="rerun",
                 selection_mode="single-row",
                 key="grid_pacientes_main",
             )
 
-            # Ações rápidas para o paciente selecionado na tabela ou seletor direto
-            st.markdown("##### ⚡ Operações do Paciente")
+            # Ações rápidas: seleção por nome ou clique na linha da tabela
+            st.markdown("##### ⚡ Selecionar Paciente pelo Nome")
             mapa_p_acoes = {p["id"]: p for p in todos_pacientes}
-            id_pre_sel = todos_pacientes[0]["id"]
-            if evento_sel and evento_sel.selection and evento_sel.selection.rows:
-                idx_row = evento_sel.selection.rows[0]
-                if 0 <= idx_row < len(todos_pacientes):
-                    id_pre_sel = todos_pacientes[idx_row]["id"]
+            ids_pac_acoes = list(mapa_p_acoes.keys())
+
+            grid_rows_atual = (
+                list(evento_sel.selection.rows)
+                if (evento_sel and evento_sel.selection and evento_sel.selection.rows)
+                else []
+            )
+            grid_rows_ant = st.session_state.get("_pac_grid_last_sel", [])
+            if grid_rows_atual != grid_rows_ant:
+                st.session_state["_pac_grid_last_sel"] = grid_rows_atual
+                if grid_rows_atual and 0 <= grid_rows_atual[0] < len(todos_pacientes):
+                    st.session_state["sel_pac_acao_rapida"] = todos_pacientes[grid_rows_atual[0]]["id"]
+
+            if st.session_state.get("sel_pac_acao_rapida") not in mapa_p_acoes:
+                st.session_state["sel_pac_acao_rapida"] = ids_pac_acoes[0]
 
             ca1, ca2, ca3, ca4 = st.columns([2.5, 1.1, 1.1, 1.1])
             with ca1:
                 pac_acao_id = st.selectbox(
-                    "Paciente selecionado:",
-                    options=list(mapa_p_acoes.keys()),
-                    index=list(mapa_p_acoes.keys()).index(id_pre_sel),
+                    "Selecione o paciente pelo nome:",
+                    options=ids_pac_acoes,
                     format_func=lambda pid: f"{mapa_p_acoes[pid]['nome']} (CPF: {formatar_cpf(mapa_p_acoes[pid].get('cpf')) or 'N/I'})",
                     label_visibility="collapsed",
                     key="sel_pac_acao_rapida",
                 )
             with ca2:
-                if st.button("✏️ Editar Paciente", type="primary", use_container_width=True, key="btn_edit_pac_sel"):
+                if st.button("✏️ Editar", type="primary", use_container_width=True, key="btn_edit_pac_sel"):
+                    prefix_ed = f"pac_form_{int(pac_acao_id)}"
+                    for k_old in list(st.session_state.keys()):
+                        if k_old.startswith(prefix_ed):
+                            del st.session_state[k_old]
                     modal_formulario_paciente(int(pac_acao_id))
             with ca3:
                 if st.button("📋 Abrir Prontuário", use_container_width=True, key="btn_pront_pac_sel"):
@@ -1642,23 +1808,45 @@ elif pag_atual == "pagamentos":
         st.session_state["filtro_pag_ano"] = datetime.now().year
     if "filtro_pag_mes" not in st.session_state:
         st.session_state["filtro_pag_mes"] = 0
+    if "filtro_pag_forma" not in st.session_state:
+        st.session_state["filtro_pag_forma"] = "Todas"
 
-    # Barra de Filtros em 3 Cards + Botão "Todos" (idêntico ao Pagamentos.razor)
-    cf_card1, cf_card2, cf_card3, cf_card4 = st.columns([2.2, 1.1, 1.4, 0.9])
+    def _limpar_filtros_pag() -> None:
+        st.session_state["filtro_pag_paciente_id"] = 0
+        st.session_state["filtro_pag_mes"] = 0
+        st.session_state["filtro_pag_forma"] = "Todas"
+        st.session_state["ui_f_pag_pac"] = 0
+        st.session_state["ui_f_pag_mes"] = 0
+        st.session_state["ui_f_pag_forma"] = "Todas"
+
+    # Sincroniza filtros vindos de Alertas (quando filtro_pag_* muda externamente)
+    if st.session_state.get("_pag_sync_pac") != st.session_state["filtro_pag_paciente_id"]:
+        st.session_state["ui_f_pag_pac"] = st.session_state["filtro_pag_paciente_id"]
+        st.session_state["_pag_sync_pac"] = st.session_state["filtro_pag_paciente_id"]
+    if st.session_state.get("_pag_sync_mes") != st.session_state["filtro_pag_mes"]:
+        st.session_state["ui_f_pag_mes"] = st.session_state["filtro_pag_mes"]
+        st.session_state["_pag_sync_mes"] = st.session_state["filtro_pag_mes"]
+    if st.session_state.get("_pag_sync_ano") != st.session_state["filtro_pag_ano"]:
+        st.session_state["ui_f_pag_ano"] = int(st.session_state["filtro_pag_ano"])
+        st.session_state["_pag_sync_ano"] = int(st.session_state["filtro_pag_ano"])
+
+    # Barra de Filtros em Cards + Botão "Todos"
+    cf_card1, cf_card2, cf_card3, cf_card4, cf_card5 = st.columns([2.0, 0.95, 1.25, 1.35, 0.85])
     with cf_card1:
         with st.container(border=True):
             st.markdown("**1. Pacientes**")
             opcoes_pac_ids = list(mapa_pac_pg.keys())
-            idx_p_atual = opcoes_pac_ids.index(st.session_state["filtro_pag_paciente_id"]) if st.session_state["filtro_pag_paciente_id"] in opcoes_pac_ids else 0
+            if st.session_state.get("ui_f_pag_pac") not in opcoes_pac_ids:
+                st.session_state["ui_f_pag_pac"] = 0
             f_pac_id = st.selectbox(
                 "Selecione o paciente:",
                 options=opcoes_pac_ids,
-                index=idx_p_atual,
                 format_func=lambda k: mapa_pac_pg[k],
                 label_visibility="collapsed",
                 key="ui_f_pag_pac",
             )
             st.session_state["filtro_pag_paciente_id"] = f_pac_id
+            st.session_state["_pag_sync_pac"] = f_pac_id
     with cf_card2:
         with st.container(border=True):
             st.markdown("**2. Ano**")
@@ -1666,37 +1854,55 @@ elif pag_atual == "pagamentos":
                 "Ano:",
                 min_value=2000,
                 max_value=2100,
-                value=int(st.session_state["filtro_pag_ano"]),
                 step=1,
                 label_visibility="collapsed",
                 key="ui_f_pag_ano",
             )
             st.session_state["filtro_pag_ano"] = int(f_ano)
+            st.session_state["_pag_sync_ano"] = int(f_ano)
     with cf_card3:
         with st.container(border=True):
             st.markdown("**3. Mês**")
             opcoes_mes = [0] + list(database.MESES_MAP.keys())
-            idx_m_atual = opcoes_mes.index(st.session_state["filtro_pag_mes"]) if st.session_state["filtro_pag_mes"] in opcoes_mes else 0
+            if st.session_state.get("ui_f_pag_mes") not in opcoes_mes:
+                st.session_state["ui_f_pag_mes"] = 0
             f_mes = st.selectbox(
                 "Selecione o mês:",
                 options=opcoes_mes,
-                index=idx_m_atual,
                 format_func=lambda m: "Todos os Meses" if m == 0 else f"{m:02d} - {database.MESES_MAP[m]}",
                 label_visibility="collapsed",
                 key="ui_f_pag_mes",
             )
             st.session_state["filtro_pag_mes"] = f_mes
+            st.session_state["_pag_sync_mes"] = f_mes
     with cf_card4:
+        with st.container(border=True):
+            st.markdown("**4. Forma de Pagamento**")
+            if st.session_state.get("ui_f_pag_forma") not in ("Todas", "1", "2"):
+                st.session_state["ui_f_pag_forma"] = "Todas"
+            f_forma = st.selectbox(
+                "Forma de Pagamento:",
+                options=["Todas", "1", "2"],
+                format_func=lambda fp: "Todas" if fp == "Todas" else database.TIPO_PAGAMENTO_MAP[fp],
+                label_visibility="collapsed",
+                key="ui_f_pag_forma",
+            )
+            st.session_state["filtro_pag_forma"] = f_forma
+    with cf_card5:
         st.markdown("<div style='height: 22px;'></div>", unsafe_allow_html=True)
-        if st.button("🔄 Todos", use_container_width=True, help="Limpar filtros e exibir todos os pagamentos", key="btn_pag_todos"):
-            st.session_state["filtro_pag_paciente_id"] = 0
-            st.session_state["filtro_pag_mes"] = 0
-            st.rerun()
+        st.button(
+            "🔄 Todos",
+            use_container_width=True,
+            help="Limpar filtros e exibir todos os pagamentos",
+            key="btn_pag_todos",
+            on_click=_limpar_filtros_pag,
+        )
 
     pagamentos_lista = database.listar_pagamentos(
         paciente_id=f_pac_id if f_pac_id > 0 else None,
         mes=f_mes if f_mes > 0 else None,
         ano=int(f_ano) if f_ano > 0 else None,
+        forma_pagamento=f_forma if f_forma in ("1", "2") else None,
     )
 
     total_pago = sum(float(pg.get("valor") or 0.0) for pg in pagamentos_lista if int(pg.get("status_pagamento") or 2) == 1)
@@ -1733,13 +1939,15 @@ elif pag_atual == "pagamentos":
             linhas_pg = []
             for pg in pagamentos_lista:
                 st_pg = int(pg.get("status_pagamento") or 2)
-                tp_pac = str(pg.get("paciente_tipo_pagamento") or "1")
+                fp_cod = database.normalizar_forma_pagamento(
+                    pg.get("forma_pagamento") or pg.get("paciente_tipo_pagamento") or "1"
+                )
                 linhas_pg.append(
                     {
                         "ID": pg["id"],
                         "Paciente": pg.get("paciente_nome") or "",
                         "Status Pagamento": "🟢 Pago" if st_pg == 1 else "🔴 Aberto",
-                        "Modalidade": database.TIPO_PAGAMENTO_MAP.get(tp_pac, "Mensal"),
+                        "Forma de Pagamento": database.TIPO_PAGAMENTO_MAP.get(fp_cod, "Mensal"),
                         "Dia Vencimento": int(pg.get("paciente_dia_vencimento") or 0),
                         "Valor": formatar_moeda(pg.get("valor")),
                         "Mês": database.MESES_MAP.get(int(pg.get("mes") or 1), ""),
@@ -1753,29 +1961,40 @@ elif pag_atual == "pagamentos":
                 df_pg,
                 use_container_width=True,
                 hide_index=True,
+                height=360,
                 on_select="rerun",
                 selection_mode="single-row",
                 key="grid_pagamentos_main",
             )
 
             mapa_pg_id = {pg["id"]: pg for pg in pagamentos_lista}
-            pg_sel_id = pagamentos_lista[0]["id"]
-            if ev_pg and ev_pg.selection and ev_pg.selection.rows:
-                idx_r = ev_pg.selection.rows[0]
-                if 0 <= idx_r < len(pagamentos_lista):
-                    pg_sel_id = pagamentos_lista[idx_r]["id"]
+            ids_pg_lista = list(mapa_pg_id.keys())
 
-            st.markdown("##### ⚡ Ações do Pagamento")
+            pg_rows_atual = (
+                list(ev_pg.selection.rows)
+                if (ev_pg and ev_pg.selection and ev_pg.selection.rows)
+                else []
+            )
+            pg_rows_ant = st.session_state.get("_pg_grid_last_sel", [])
+            if pg_rows_atual != pg_rows_ant:
+                st.session_state["_pg_grid_last_sel"] = pg_rows_atual
+                if pg_rows_atual and 0 <= pg_rows_atual[0] < len(pagamentos_lista):
+                    st.session_state["sel_pg_acao_rapida"] = pagamentos_lista[pg_rows_atual[0]]["id"]
+
+            if st.session_state.get("sel_pg_acao_rapida") not in mapa_pg_id:
+                st.session_state["sel_pg_acao_rapida"] = ids_pg_lista[0]
+
+            st.markdown("##### ⚡ Selecionar Pagamento pelo Nome")
             cp1, cp2, cp3, cp4 = st.columns([2.6, 1.2, 1.1, 1.1])
             with cp1:
                 pg_id_acao = st.selectbox(
-                    "Pagamento selecionado:",
-                    options=list(mapa_pg_id.keys()),
-                    index=list(mapa_pg_id.keys()).index(pg_sel_id),
+                    "Selecione o pagamento pelo nome:",
+                    options=ids_pg_lista,
                     format_func=lambda pid: (
-                        f"#{pid} • {mapa_pg_id[pid].get('paciente_nome')} — "
-                        f"{database.MESES_MAP.get(int(mapa_pg_id[pid].get('mes') or 1))}/{mapa_pg_id[pid].get('ano')} "
-                        f"({formatar_moeda(mapa_pg_id[pid].get('valor'))})"
+                        f"{mapa_pg_id[pid].get('paciente_nome')} — "
+                        f"{database.MESES_MAP.get(int(mapa_pg_id[pid].get('mes') or 1))}/{mapa_pg_id[pid].get('ano')} • "
+                        f"{database.TIPO_PAGAMENTO_MAP.get(database.normalizar_forma_pagamento(mapa_pg_id[pid].get('forma_pagamento') or mapa_pg_id[pid].get('paciente_tipo_pagamento') or '1'), 'Mensal')} • "
+                        f"{formatar_moeda(mapa_pg_id[pid].get('valor'))} [#{pid}]"
                     ),
                     label_visibility="collapsed",
                     key="sel_pg_acao_rapida",
@@ -1790,6 +2009,9 @@ elif pag_atual == "pagamentos":
                         {
                             "paciente_id": obj_pg_sel["paciente_id"],
                             "status_pagamento": novo_st_rapido,
+                            "forma_pagamento": database.normalizar_forma_pagamento(
+                                obj_pg_sel.get("forma_pagamento") or obj_pg_sel.get("paciente_tipo_pagamento") or "1"
+                            ),
                             "valor": obj_pg_sel["valor"],
                             "mes": obj_pg_sel["mes"],
                             "ano": obj_pg_sel["ano"],

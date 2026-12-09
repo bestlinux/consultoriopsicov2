@@ -4,10 +4,14 @@ Baseado na arquitetura do HqCatalog e nas credenciais do ApiConsultorio/Consulto
 """
 
 import os
+import time
 import hashlib
 import streamlit as st
 from typing import Tuple, Optional
 import database
+
+USUARIO_FIXO_LOGIN = "aparecidagago@gmail.com"
+SESSION_TIMEOUT_SECONDS = 4 * 60 * 60  # 4 horas
 
 
 def _hash_senha(senha: str) -> str:
@@ -73,7 +77,9 @@ def fazer_logout() -> None:
     """Encerra a sessão do usuário atual."""
     st.session_state["authenticated"] = False
     st.session_state["logged_user"] = None
-    st.session_state["pagina_atual"] = "alertas"
+    st.session_state["auth_expires_at"] = None
+    st.session_state["auth_expired_msg"] = False
+    st.session_state["pagina_atual"] = "agendas"
     if "pagina" in st.query_params:
         del st.query_params["pagina"]
     st.rerun()
@@ -128,39 +134,43 @@ def render_login_screen() -> None:
 
         with st.container(border=True):
             st.subheader("🔐 Login")
+            if st.session_state.get("auth_expired_msg"):
+                st.warning("⏳ Sua sessão expirou após 4 horas. Por favor, faça login novamente.")
             with st.form("form_login_app", clear_on_submit=False):
                 usuario_input = st.text_input(
                     "📧 E-mail ou Usuário:",
-                    placeholder="Ex: aparecidagago@gmail.com",
-                    value="",
+                    value=USUARIO_FIXO_LOGIN,
+                    disabled=True,
                 )
                 senha_input = st.text_input(
                     "🔑 Senha:",
                     type="password",
                     placeholder="Digite sua senha",
                 )
-                lembrar = st.checkbox("Lembrar sessão", value=True)
+                lembrar = st.checkbox("Lembrar sessão (expira em 4h)", value=True)
 
                 btn_login = st.form_submit_button(
                     "🚀 Entrar no Sistema", type="primary", use_container_width=True
                 )
 
                 if btn_login:
-                    if not usuario_input.strip() or not senha_input:
-                        st.warning("⚠️ Por favor, preencha o e-mail/usuário e a senha.")
+                    if not senha_input:
+                        st.warning("⚠️ Por favor, digite a senha.")
                     else:
-                        ok, user_label = verificar_credenciais(usuario_input, senha_input)
+                        ok, user_label = verificar_credenciais(USUARIO_FIXO_LOGIN, senha_input)
                         if ok:
                             st.session_state["authenticated"] = True
-                            st.session_state["logged_user"] = user_label
+                            st.session_state["logged_user"] = user_label or USUARIO_FIXO_LOGIN
                             st.session_state["remember_me"] = lembrar
-                            st.session_state["pagina_atual"] = "alertas"
+                            st.session_state["auth_expires_at"] = time.time() + SESSION_TIMEOUT_SECONDS
+                            st.session_state["auth_expired_msg"] = False
+                            st.session_state["pagina_atual"] = "agendas"
                             if "pagina" in st.query_params:
                                 del st.query_params["pagina"]
-                            st.success("✅ Login realizado com sucesso! Carregando consultório...")
+                            st.success("✅ Login realizado com sucesso! Carregando agenda...")
                             st.rerun()
                         else:
-                            st.error("❌ E-mail ou senha inválidos.")
+                            st.error("❌ Senha inválida.")
 
         st.caption(
             "Todos os direitos reservados para Aparecida Gago Machado - CRP 06/149382 - aparecidagago@gmail.com"
@@ -169,12 +179,25 @@ def render_login_screen() -> None:
 
 def verificar_autenticacao() -> bool:
     """
-    Controla o fluxo de autenticação.
-    Se o usuário estiver autenticado, retorna True e permite continuar.
+    Controla o fluxo de autenticação com expiração automática após 4 horas.
+    Se o usuário estiver autenticado e dentro do prazo, retorna True e permite continuar.
     Caso contrário, exibe a tela de login e bloqueia a renderização do restante do app.
     """
     if "authenticated" not in st.session_state:
         st.session_state["authenticated"] = False
+
+    if st.session_state["authenticated"]:
+        expires_at = st.session_state.get("auth_expires_at")
+        if expires_at is None:
+            st.session_state["auth_expires_at"] = time.time() + SESSION_TIMEOUT_SECONDS
+        elif time.time() >= float(expires_at):
+            st.session_state["authenticated"] = False
+            st.session_state["logged_user"] = None
+            st.session_state["auth_expires_at"] = None
+            st.session_state["auth_expired_msg"] = True
+            st.session_state["pagina_atual"] = "agendas"
+            if "pagina" in st.query_params:
+                del st.query_params["pagina"]
 
     if not st.session_state["authenticated"]:
         render_login_screen()

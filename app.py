@@ -106,10 +106,10 @@ if "db_migrado_v2" not in st.session_state:
     st.session_state["db_inicializado"] = True
     st.session_state["db_migrado_v2"] = True
 
-# Sincroniza página atual com query_params (como no HqCatalog)
+# Sincroniza página atual com query_params (padrão: Agenda)
 if "pagina_atual" not in st.session_state:
-    pag_qp = st.query_params.get("pagina", "alertas")
-    st.session_state["pagina_atual"] = pag_qp if pag_qp in ("alertas", "agendas", "pacientes", "pagamentos", "prontuarios", "home") else "alertas"
+    pag_qp = st.query_params.get("pagina", "agendas")
+    st.session_state["pagina_atual"] = pag_qp if pag_qp in ("alertas", "agendas", "pacientes", "pagamentos", "prontuarios", "home") else "agendas"
 
 
 # ---------------------------------------------------------------------------
@@ -168,9 +168,9 @@ def formatar_datahora_br(dt_str: Optional[str]) -> str:
 
 def navegar_para(nome_pagina: str) -> None:
     st.session_state["pagina_atual"] = nome_pagina
-    if nome_pagina == "alertas" and "pagina" in st.query_params:
+    if nome_pagina == "agendas" and "pagina" in st.query_params:
         del st.query_params["pagina"]
-    elif nome_pagina != "alertas":
+    elif nome_pagina != "agendas":
         st.query_params["pagina"] = nome_pagina
     st.rerun()
 
@@ -1060,7 +1060,7 @@ def modal_editar_prontuario(prontuario: Dict[str, Any]):
 # BARRA LATERAL (SIDEBAR) - ESTILO HQCATALOG + NAVMENU DO CONSULTORIOUI
 # ---------------------------------------------------------------------------
 stats_gerais = database.obter_estatisticas()
-pag_atual = st.session_state.get("pagina_atual", "alertas")
+pag_atual = st.session_state.get("pagina_atual", "agendas")
 
 with st.sidebar:
     st.markdown("### 🧠 Consultório Psico")

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 import database
 
-PASTA_CSV_PADRAO = r"C:\Users\bestl\OneDrive\Área de Trabalho\Banco de Dados Psico"
+PASTA_CSV_PADRAO = os.getenv("LEGADO_CSV_DIR", "")
 
 
 def _limpar_str(val: Optional[str]) -> str:
@@ -87,10 +87,16 @@ def _ler_csv_primeira_ocorrencia_colunas(caminho_csv: str) -> List[Dict[str, str
 
 
 def importar_csvs_legado(
-    pasta_csv: str = PASTA_CSV_PADRAO,
+    pasta_csv: str = "",
     db_path: str = database.DB_DEFAULT_PATH,
 ) -> Dict[str, int]:
     """Importa Pacientes.csv, Agenda.csv, Pagamentos.csv e Prontuarios.csv para o SQLite."""
+    pasta_csv = pasta_csv or PASTA_CSV_PADRAO
+    if not pasta_csv:
+        raise ValueError(
+            "Informe a pasta dos CSVs legados como argumento ou defina "
+            "a variável de ambiente LEGADO_CSV_DIR."
+        )
     database.init_db(db_path=db_path)
 
     arq_pacientes = os.path.join(pasta_csv, "Pacientes.csv")
@@ -116,7 +122,7 @@ def importar_csvs_legado(
         cur.execute("DELETE FROM agendas;")
         cur.execute("DELETE FROM pacientes;")
 
-        # 1. Importar Pacientes (35 registros)
+        # 1. Importar Pacientes
         ids_pacientes_validos = set()
         for r in rows_pacientes:
             pid = _limpar_int(r.get("Id"))
@@ -157,7 +163,7 @@ def importar_csvs_legado(
                 ),
             )
 
-        # 2. Importar Agendas (2.990 registros)
+        # 2. Importar Agendas
         tot_agendas = 0
         for r in rows_agenda:
             aid = _limpar_int(r.get("Id"))
@@ -192,7 +198,7 @@ def importar_csvs_legado(
             )
             tot_agendas += 1
 
-        # 3. Importar Pagamentos (1.000 registros)
+        # 3. Importar Pagamentos
         tot_pagamentos = 0
         for r in rows_pagamentos:
             pg_id = _limpar_int(r.get("Id"))
@@ -220,7 +226,7 @@ def importar_csvs_legado(
             )
             tot_pagamentos += 1
 
-        # 4. Importar Prontuários (105 registros)
+        # 4. Importar Prontuários
         tot_prontuarios = 0
         for r in rows_prontuarios:
             pr_id = _limpar_int(r.get("Id"))
@@ -269,7 +275,9 @@ def importar_csvs_legado(
 
 
 if __name__ == "__main__":
-    resultado = importar_csvs_legado()
+    import sys
+
+    resultado = importar_csvs_legado(pasta_csv=sys.argv[1] if len(sys.argv) > 1 else "")
     print("✅ Importação concluída com sucesso!")
     for k, v in resultado.items():
         print(f"  - {k.capitalize()}: {v:,} registros importados")

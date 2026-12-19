@@ -10,12 +10,20 @@ from datetime import datetime
 from email.message import EmailMessage
 from typing import Tuple, Optional
 
+from config import get_secret
+
 
 ORGANIZADOR_NOME = "Aparecida Gago Machado"
 ORGANIZADOR_CRP = "CRP 06/149382"
 ORGANIZADOR_EMAIL = "aparecidagago@gmail.com"
 ASSUNTO_PADRAO = "Sessao de Psicoterapia"
-WHEREBY_PADRAO = os.getenv("WHEREBY_URL", "https://whereby.com/aparecida-machado")
+def obter_whereby_url() -> Optional[str]:
+    """Link da sala Whereby vindo só da configuração (ambiente/secrets)."""
+    return get_secret("WHEREBY_ROOM_URL", aliases=("WHEREBY_URL",))
+
+
+# Compatibilidade: valor no momento da importação (pode ser None).
+WHEREBY_PADRAO = obter_whereby_url()
 
 
 def _formatar_dt_ics(dt: datetime) -> str:
@@ -40,7 +48,7 @@ def gerar_conteudo_ics(
     dtstamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
     dtstart = _formatar_dt_ics(inicio_sessao)
     dtend = _formatar_dt_ics(fim_sessao)
-    location = local_sessao or WHEREBY_PADRAO
+    location = local_sessao or obter_whereby_url() or "Online (link não configurado)"
 
     descricao = (
         f"Sessao de Psicoterapia com {ORGANIZADOR_NOME} ({ORGANIZADOR_CRP}).\\n"
@@ -107,7 +115,7 @@ def enviar_email_agendamento(
     Gera o arquivo .ics do agendamento e tenta enviar por SMTP caso SMTP_PASSWORD esteja configurado.
     Retorna: (enviado_smtp: bool, mensagem: str, conteudo_ics: str)
     """
-    local_sessao = WHEREBY_PADRAO if tipo_consulta == 1 else "Consultório Presencial"
+    local_sessao = (obter_whereby_url() or "Online (link não configurado)") if tipo_consulta == 1 else "Consultório Presencial"
     ics_content = gerar_conteudo_ics(
         paciente_nome=paciente_nome,
         paciente_email=paciente_email or "",

@@ -4,12 +4,24 @@ do Consultório Psico (SQLite + Regras de Domínio do ApiConsultorio/Consultorio
 """
 
 import os
+import sqlite3
+import tempfile
 from datetime import datetime, date
+
+# Configuração fictícia de teste — nenhum segredo real, banco isolado.
+os.environ.setdefault("APP_USERNAME", "teste@exemplo.invalid")
+os.environ.setdefault("APP_PASSWORD", "senha-de-teste-ficticia")
+os.environ.setdefault("USE_LOCAL_DB", "true")
+os.environ.setdefault("WHEREBY_ROOM_URL", "https://whereby.com/sala-de-teste-ficticia")
+os.environ.pop("ADMIN_EMAIL", None)
+os.environ.pop("ADMIN_PASSWORD", None)
+
 import database
 import auth
 import email_service
 
-TEST_DB = "test_consultorio_temp.db"
+_TEST_DIR = tempfile.TemporaryDirectory(prefix="consultorio-teste-")
+TEST_DB = os.path.join(_TEST_DIR.name, "test_consultorio_temp.db")
 
 
 def rodar_testes():
@@ -20,9 +32,17 @@ def rodar_testes():
         print("1. Inicializando banco SQLite de teste...")
         database.init_db(db_path=TEST_DB)
 
-        print("2. Testando autenticação padrão da Dra. Aparecida...")
-        ok, user = auth.verificar_credenciais("aparecidagago@gmail.com", "200314Amor@")
-        assert ok is True and user == "aparecidagago@gmail.com", "Falha no login padrão"
+        print("2. Testando autenticação configurada e recusas...")
+        ok, user = auth.verificar_credenciais("teste@exemplo.invalid", "senha-de-teste-ficticia")
+        assert ok is True and user == "teste@exemplo.invalid", "Falha no login configurado"
+        ok_errada, _ = auth.verificar_credenciais("teste@exemplo.invalid", "senha-errada-ficticia")
+        assert ok_errada is False, "Senha errada não deveria autenticar"
+        ok_admin, _ = auth.verificar_credenciais("admin", "senha-errada-ficticia")
+        assert ok_admin is False, "Não deve existir conta de fallback"
+        conn = sqlite3.connect(TEST_DB)
+        total_usuarios = conn.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0]
+        conn.close()
+        assert total_usuarios == 0, "init_db não deve criar usuário sem bootstrap configurado"
 
         print("3. Testando criação de Paciente + geração automática de 3 Prontuários e Aniversários na Agenda...")
         pac_id = database.criar_paciente(
@@ -117,8 +137,6 @@ def rodar_testes():
         )
         assert "BEGIN:VCALENDAR" in ics_str and "FREQ=WEEKLY;INTERVAL=1;COUNT=4" in ics_str
 
-        # Garante também que o banco principal `consultorio.db` esteja inicializado e pronto
-        database.init_db()
         print("\n✅ TODOS OS TESTES PASSARAM COM SUCESSO!")
 
     finally:

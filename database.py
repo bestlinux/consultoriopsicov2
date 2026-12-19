@@ -16,6 +16,8 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import requests
 
+from config import get_secret
+
 try:
     import pandas as pd
 except ImportError:
@@ -135,46 +137,46 @@ PAGINAS_PRONTUARIO_PADRAO = ["Queixa", "Entrevista", "Sessões"]
 # ---------------------------------------------------------------------------
 # CAMADA DE CONEXÃO SQLITE LOCAL + SUPORTE HÍBRIDO TURSO CLOUD
 # ---------------------------------------------------------------------------
-DEFAULT_TURSO_URL = "libsql://consultoriopsico-bestlinux.aws-us-east-2.turso.io"
-DEFAULT_TURSO_TOKEN = (
-    "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9."
-    "eyJhIjoicnciLCJpYXQiOjE3OTQ2NjM4NDQsImlkIjoiMDFhMWRhNDktZjIwMS03ODc5LWI2OTEtYjc0ODY5ZjdmMzE3Iiwia2lkIjoiZUJxM2hpRWlBOC1kN05kejBLd2FkWW9ZZXo1allBUnBFcTNPeDN6anFETSIsInJpZCI6ImNiNmJhZjdmLWIxNTktNGQ2Zi05MjFkLWYzOWI0ODBhNDBmMiJ9."
-    "Mt0GPXyyqJTuq7s0GbXl3bfmzSWqc-60zGIP28TrI_NbNPsOI9VVTW9FgXfQ__jHLK-22reTh1aCFH67sA5fAg"
-)
+def _usar_banco_local() -> bool:
+    return os.getenv("USE_LOCAL_DB", "false").strip().lower() in ("true", "1", "yes")
+
+
+def turso_configurado() -> bool:
+    """True se URL e token do Turso estiverem configurados (sem expor valores)."""
+    return bool(
+        get_secret("TURSO_DATABASE_URL", aliases=("TURSO_DB_URL",))
+        and get_secret("TURSO_AUTH_TOKEN", aliases=("TURSO_TOKEN",))
+    )
 
 
 def get_turso_credentials(ignorar_flag_local: bool = False) -> Tuple[Optional[str], Optional[str]]:
-    """Recupera as credenciais do Turso do ambiente ou dos secrets do Streamlit."""
-    if not ignorar_flag_local and os.getenv("USE_LOCAL_DB", "false").lower() in ("true", "1", "yes"):
+    """
+    Recupera as credenciais do Turso do ambiente ou dos secrets do Streamlit.
+
+    Não há URL nem token padrão no código. Fora do modo local explícito
+    (``USE_LOCAL_DB=true``), a ausência de configuração falha fechado com
+    erro claro, em vez de usar qualquer valor embutido.
+    """
+    if not ignorar_flag_local and _usar_banco_local():
         return None, None
 
-    url = os.getenv("TURSO_DATABASE_URL") or os.getenv("TURSO_DB_URL")
-    token = os.getenv("TURSO_AUTH_TOKEN") or os.getenv("TURSO_TOKEN")
-
+    url = get_secret("TURSO_DATABASE_URL", aliases=("TURSO_DB_URL",))
+    token = get_secret("TURSO_AUTH_TOKEN", aliases=("TURSO_TOKEN",))
     if not url or not token:
-        try:
-            import streamlit as st
-            if hasattr(st, "secrets"):
-                if "TURSO_DATABASE_URL" in st.secrets:
-                    url = st.secrets["TURSO_DATABASE_URL"]
-                elif "TURSO_DB_URL" in st.secrets:
-                    url = st.secrets["TURSO_DB_URL"]
-
-                if "TURSO_AUTH_TOKEN" in st.secrets:
-                    token = st.secrets["TURSO_AUTH_TOKEN"]
-                elif "TURSO_TOKEN" in st.secrets:
-                    token = st.secrets["TURSO_TOKEN"]
-        except Exception:
-            pass
-
-    return url or DEFAULT_TURSO_URL, token or DEFAULT_TURSO_TOKEN
+        raise RuntimeError(
+            "Configuração ausente: defina TURSO_DATABASE_URL e "
+            "TURSO_AUTH_TOKEN nas variáveis de ambiente ou nos secrets do "
+            "Streamlit, ou defina USE_LOCAL_DB=true para usar o SQLite local."
+        )
+    return url, token
 
 
 def is_using_turso() -> bool:
     """Verifica se o banco está configurado para usar o Turso Cloud."""
+    if _usar_banco_local():
+        return False
     url, token = get_turso_credentials()
     return bool(url and token)
-
 
 class TursoRow(tuple):
     """Representação leve e compatível de uma linha retornada pelo Turso Cloud ou SQLite."""
@@ -501,16 +503,31 @@ def init_db(db_path: str = DB_DEFAULT_PATH, force: bool = False) -> None:
     except Exception:
         pass
 
-    # Garante usuário padrão da Dra. Aparecida cadastrado na tabela usuarios
-    senha_hash_padrao = hashlib.sha256("200314Amor@".encode("utf-8")).hexdigest()
-    executar_sql(
-        """
-        INSERT OR IGNORE INTO usuarios (nome, email, senha_hash)
-        VALUES (?, ?, ?)
-        """,
-        ["Aparecida Gago Machado", "aparecidagago@gmail.com", senha_hash_padrao],
-        db_path=db_path,
-    )
+    # Bootstrap opcional do usuário inicial: só cria/atualiza se
+    # ADMIN_EMAIL e ADMIN_PASSWORD estiverem configurados no ambiente/secrets.
+    # Sem essas variáveis, nenhum usuário é criado automaticamente.
+    # Remova ADMIN_PASSWORD da configuração depois do primeiro uso.
+    admin_email = get_secret("ADMIN_EMAIL")
+    admin_senha = get_secret("ADMIN_PASSWORD")
+    if bool(admin_email) != bool(admin_senha):
+        raise RuntimeError(
+            "Configuração incompleta: defina ADMIN_EMAIL e ADMIN_PASSWORD "
+            "juntos para o bootstrap do usuário, ou nenhum dos dois."
+        )
+    if admin_email and admin_senha:
+        admin_nome = get_secret("ADMIN_NOME") or "Administrador"
+        senha_hash = hashlib.sha256(admin_senha.encode("utf-8")).hexdigest()
+        executar_sql(
+            """
+            INSERT INTO usuarios (nome, email, senha_hash)
+            VALUES (?, ?, ?)
+            ON CONFLICT(email) DO UPDATE SET
+                nome = excluded.nome,
+                senha_hash = excluded.senha_hash
+            """,
+            [admin_nome, admin_email.strip().lower(), senha_hash],
+            db_path=db_path,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1607,7 +1624,7 @@ def sincronizar_local_para_turso(
     """Envia os dados do banco SQLite local para o Turso Cloud em lotes via HTTP Pipeline."""
     url, token = get_turso_credentials(ignorar_flag_local=True)
     if not url or not token:
-        raise ValueError("Configure TURSO_DATABASE_URL e TURSO_AUTH_TOKEN no arquivo .env.")
+        raise ValueError("Configure TURSO_DATABASE_URL e TURSO_AUTH_TOKEN no .env ou nos secrets do Streamlit.")
 
     inicio_t = time.time()
     _garantir_schema_turso()
@@ -1654,7 +1671,7 @@ def sincronizar_turso_para_local(
     """Baixa os dados do Turso Cloud para o banco SQLite local."""
     url, token = get_turso_credentials(ignorar_flag_local=True)
     if not url or not token:
-        raise ValueError("Configure TURSO_DATABASE_URL e TURSO_AUTH_TOKEN no arquivo .env.")
+        raise ValueError("Configure TURSO_DATABASE_URL e TURSO_AUTH_TOKEN no .env ou nos secrets do Streamlit.")
 
     inicio_t = time.time()
     backup_path = None

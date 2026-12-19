@@ -1,77 +1,54 @@
 """
 Módulo de Autenticação para o Consultório Psico (Streamlit).
-Baseado na arquitetura do HqCatalog e nas credenciais do ApiConsultorio/ConsultorioUI.
+
+A credencial de acesso é lida apenas de variável de ambiente ou dos
+secrets do Streamlit. Não há senha padrão nem conta de fallback no código:
+sem ``APP_PASSWORD`` configurado, o login falha fechado.
 """
 
-import os
+import hmac
 import time
-import hashlib
 import streamlit as st
 from typing import Tuple, Optional
-import database
+
+from config import get_secret
 
 USUARIO_FIXO_LOGIN = "aparecidagago@gmail.com"
 SESSION_TIMEOUT_SECONDS = 4 * 60 * 60  # 4 horas
 
 
-def _hash_senha(senha: str) -> str:
-    return hashlib.sha256(senha.encode("utf-8")).hexdigest()
-
-
-def obter_credenciais_configuradas() -> Tuple[str, str]:
+def obter_credenciais_configuradas() -> Optional[Tuple[str, str]]:
     """
-    Retorna o usuário e a senha esperados do ambiente (.env) ou dos secrets do Streamlit.
-    Padrão de fallback: aparecidagago@gmail.com / 200314Amor@ (e também aceita admin / admin123).
+    Retorna (usuário, senha) configurados, ou None se a senha não estiver
+    configurada. ``APP_USERNAME`` é opcional (a tela usa o usuário fixo);
+    ``APP_PASSWORD`` é obrigatória e nunca tem valor padrão.
     """
-    usuario_padrao = "aparecidagago@gmail.com"
-    senha_padrao = "200314Amor@"
-
-    usuario = os.getenv("APP_USERNAME")
-    senha = os.getenv("APP_PASSWORD")
-
-    try:
-        if hasattr(st, "secrets"):
-            if not usuario and "APP_USERNAME" in st.secrets:
-                usuario = st.secrets["APP_USERNAME"]
-            if not senha and "APP_PASSWORD" in st.secrets:
-                senha = st.secrets["APP_PASSWORD"]
-    except Exception:
-        pass
-
-    return usuario or usuario_padrao, senha or senha_padrao
+    senha = get_secret("APP_PASSWORD")
+    if not senha:
+        return None
+    usuario = get_secret("APP_USERNAME") or USUARIO_FIXO_LOGIN
+    return usuario, senha
 
 
 def verificar_credenciais(usuario_digitado: str, senha_digitada: str) -> Tuple[bool, Optional[str]]:
     """
-    Verifica se o usuário e senha digitados correspondem às credenciais configuradas
-    ou a um usuário cadastrado na tabela `usuarios` do SQLite.
+    Verifica as credenciais somente contra a configuração
+    (ambiente/secrets). Sem configuração, recusa o acesso.
     Retorna (autenticado: bool, nome_exibicao: str | None).
     """
-    u_clean = usuario_digitado.strip().lower()
-    usuario_esperado, senha_esperada = obter_credenciais_configuradas()
+    configuradas = obter_credenciais_configuradas()
+    if configuradas is None:
+        return False, None
 
-    # 1. Credenciais principais (.env ou Dra. Aparecida)
-    if u_clean == usuario_esperado.strip().lower() and senha_digitada == senha_esperada:
-        return True, usuario_digitado.strip()
-
-    # 2. Credenciais padrão da Dra. Aparecida (caso .env tenha sido alterado para outro)
-    if u_clean in ("aparecidagago@gmail.com", "aparecida") and senha_digitada == "200314Amor@":
-        return True, "aparecidagago@gmail.com"
-
-    # 3. Fallback admin padrão (estilo HqCatalog)
-    if u_clean == "admin" and senha_digitada == "admin123":
-        return True, "admin"
-
-    # 4. Verifica no banco SQLite (tabela usuarios)
-    try:
-        user_db = database.autenticar_usuario_db(u_clean, senha_digitada)
-        if user_db:
-            return True, user_db.get("email") or user_db.get("nome") or usuario_digitado.strip()
-    except Exception:
-        pass
+    usuario_esperado, senha_esperada = configuradas
+    usuario_ok = hmac.compare_digest(
+        usuario_digitado.strip().lower(), usuario_esperado.strip().lower()
+    )
+    senha_ok = hmac.compare_digest(senha_digitada, senha_esperada)
+    if usuario_ok and senha_ok:
+        return True, usuario_esperado.strip()
 
     return False, None
-
 
 def fazer_logout() -> None:
     """Encerra a sessão do usuário atual."""
@@ -87,6 +64,12 @@ def fazer_logout() -> None:
 
 def render_login_screen() -> None:
     """Renderiza a tela de login inspirada no ConsultorioUI (Login.razor) e HqCatalog."""
+    if obter_credenciais_configuradas() is None:
+        st.error(
+            "⚠️ Configuração ausente: defina APP_PASSWORD nas variáveis de "
+            "ambiente ou nos secrets do Streamlit para liberar o acesso."
+        )
+        return
     st.markdown(
         """
         <style>

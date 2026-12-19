@@ -1124,7 +1124,7 @@ with st.sidebar:
     st.markdown("---")
 
     # Status do Banco de Dados (SQLite Local vs Turso Cloud - idêntico ao HqCatalog)
-    tem_cred_turso = bool(database.get_turso_credentials(ignorar_flag_local=True)[0])
+    tem_cred_turso = database.turso_configurado()
     if database.is_using_turso():
         st.success("☁️ **Banco: Turso Cloud**", icon="🗄️")
         with st.expander("🔄 Sincronização / Backup", expanded=False):
@@ -1327,7 +1327,16 @@ elif pag_atual == "agendas":
             modal_incluir_agendamento(data_padrao=st.session_state["agenda_data_ref"])
     with col_btn_whereby:
         st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
-        st.link_button("🎥 Abrir Sala Whereby", url=email_service.WHEREBY_PADRAO, use_container_width=True)
+        whereby_url = email_service.obter_whereby_url()
+        if whereby_url:
+            st.link_button("🎥 Abrir Sala Whereby", url=whereby_url, use_container_width=True)
+        else:
+            st.button(
+                "🎥 Sala Whereby não configurada",
+                disabled=True,
+                use_container_width=True,
+                help="Defina WHEREBY_ROOM_URL no .env ou nos secrets do Streamlit.",
+            )
 
     # Legenda de cores igual ao OnAppointmentRender do Agenda.razor
     st.markdown(

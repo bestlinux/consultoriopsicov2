@@ -1,8 +1,28 @@
 __pycache__/
 *.py[cod]
 *$py.class
+
+# Segredos e configuração local (manter só o exemplo com placeholders)
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Bancos de dados e backups (dados clínicos)
 *.db
 *.db-journal
 *.db-wal
+*.db-shm
+backups/
+backup/
+
+# Exportações/importações com dados de pacientes
+*.csv
 *.ics
+
+# Chaves e certificados
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*

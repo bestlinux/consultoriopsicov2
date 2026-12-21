@@ -530,6 +530,18 @@ def modal_editar_agendamento(agendamento_id: int):
                 "💡 *Ao salvar como **Atendido** ou **Faltou**, um lançamento financeiro em aberto será gerado automaticamente em **Pagamentos**.*"
             )
 
+        rotulo_registro = {
+            2: "📋 Anotar falta no prontuário",
+            3: "📋 Anotar cancelamento no prontuário",
+        }.get(sc_atual, "📋 Registrar sessão no prontuário")
+        if st.button(rotulo_registro, use_container_width=True, key=f"btn_registro_prontuario_ag_{agendamento_id}"):
+            st.session_state["prontuario_paciente_id"] = int(ag["paciente_id"])
+            st.session_state["sel_paciente_prontuario"] = int(ag["paciente_id"])
+            st.session_state["prontuario_forcar_paciente"] = True
+            st.session_state["prontuario_agenda_id"] = int(agendamento_id)
+            st.session_state.pop("registro_sessao_editando_id", None)
+            navegar_para("prontuarios")
+
         st.markdown("---")
         b1, b2, b3 = st.columns(3)
         with b1:
@@ -1018,9 +1030,11 @@ def modal_formulario_pagamento(pagamento: Optional[Dict[str, Any]] = None):
 # MODAL (@st.dialog) DE PRONTUÁRIO (Prontuarios.razor)
 # ---------------------------------------------------------------------------
 @st.dialog("📋 Edição de Prontuário Clínico", width="large")
-def modal_editar_prontuario(prontuario: Dict[str, Any]):
+def modal_editar_prontuario(prontuario: Dict[str, Any], legado_travado: bool = False):
     st.markdown(f"### 👤 Prontuário: **{prontuario.get('paciente_nome')}** — Aba: **{prontuario.get('pagina')}**")
     st.caption(f"Última atualização: {prontuario.get('atualizado_em') or 'Recente'}")
+    if legado_travado:
+        st.info("Prontuário antigo em somente leitura. Destrave o legado na aba Legado para editar.")
 
     conteudo_atual = prontuario.get("conteudo") or ""
     # Se o conteúdo veio de legado HTML (RadzenHtmlEditor), preserva ou permite edição limpa
@@ -1032,28 +1046,656 @@ def modal_editar_prontuario(prontuario: Dict[str, Any]):
             value=conteudo_atual,
             height=380,
             key=f"txt_pront_{prontuario['id']}",
+            disabled=legado_travado,
         )
 
     with aba_preview:
         with st.container(border=True):
-            if novo_conteudo.strip():
+            if novo_conteudo.strip() and legado_travado:
+                st.text(novo_conteudo)
+            elif novo_conteudo.strip():
                 st.markdown(novo_conteudo, unsafe_allow_html=True)
             else:
                 st.caption("*Nenhum conteúdo registrado nesta seção ainda.*")
 
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("💾 Salvar Prontuário", type="primary", use_container_width=True, key=f"btn_save_pront_{prontuario['id']}"):
-            database.atualizar_prontuario(
-                int(prontuario["id"]),
-                prontuario.get("pagina") or "Sessões",
-                novo_conteudo,
-            )
-            st.toast(f"✅ Prontuário ({prontuario.get('pagina')}) salvo com sucesso!", icon="📋")
-            st.rerun()
+        if st.button(
+            "💾 Salvar Prontuário",
+            type="primary",
+            use_container_width=True,
+            key=f"btn_save_pront_{prontuario['id']}",
+            disabled=legado_travado,
+        ):
+            try:
+                database.atualizar_prontuario(
+                    int(prontuario["id"]),
+                    prontuario.get("pagina") or "Sessões",
+                    novo_conteudo,
+                )
+            except PermissionError as exc:
+                st.error(str(exc))
+            else:
+                st.toast(f"✅ Prontuário ({prontuario.get('pagina')}) salvo com sucesso!", icon="📋")
+                st.rerun()
     with c2:
         if st.button("Cancelar", use_container_width=True, key=f"btn_cancel_pront_{prontuario['id']}"):
             st.rerun()
+
+# ---------------------------------------------------------------------------
+# PRONTUÁRIO RESUMIDO (FASE 1): RESUMÃO, SESSÕES, HISTÓRICO E LEGADO
+# Campos novos são sempre exibidos como texto comum, sem HTML.
+# ---------------------------------------------------------------------------
+def _resumo_key(paciente_id: int, campo: str) -> str:
+    return f"resumo_{int(paciente_id)}_{campo}"
+
+
+def _coletar_resumo_form(paciente_id: int) -> Dict[str, str]:
+    return {
+        campo: str(st.session_state.get(_resumo_key(paciente_id, campo)) or "")
+        for campo in database.CAMPOS_RESUMO
+    }
+
+
+def _salvar_rascunho_resumo_callback(paciente_id: int) -> None:
+    """Autosave do rascunho a cada edição confirmada de um campo do resumão."""
+    try:
+        rascunho = database.salvar_rascunho_resumo(
+            int(paciente_id),
+            _coletar_resumo_form(paciente_id),
+            versao_base=st.session_state.get("resumo_versao_base"),
+        )
+        st.session_state["resumo_rascunho_salvo_em"] = (
+            rascunho.get("atualizado_em") if rascunho else None
+        )
+    except Exception:
+        st.toast("Não foi possível salvar o rascunho agora.", icon="⚠️")
+
+
+def _carregar_resumo_no_form(
+    paciente_id: int,
+    dados: Optional[Dict[str, Any]],
+    versao_base: Optional[int],
+    fonte: str,
+    rascunho_salvo_em: Optional[str] = None,
+) -> None:
+    dados = dados or {}
+    for campo in database.CAMPOS_RESUMO:
+        st.session_state[_resumo_key(paciente_id, campo)] = str(dados.get(campo) or "")
+    st.session_state["resumo_paciente_carregado"] = int(paciente_id)
+    st.session_state["resumo_versao_base"] = versao_base
+    st.session_state["resumo_fonte"] = fonte
+    st.session_state["resumo_rascunho_salvo_em"] = rascunho_salvo_em
+
+
+def _inicializar_resumo_form(paciente_id: int, forcar: bool = False) -> None:
+    if not forcar and st.session_state.get("resumo_paciente_carregado") == int(paciente_id):
+        return
+    rascunho = database.obter_rascunho_resumo(int(paciente_id))
+    atual = database.obter_resumo_atual(int(paciente_id))
+    if rascunho:
+        _carregar_resumo_no_form(
+            paciente_id,
+            rascunho,
+            versao_base=rascunho.get("versao_base"),
+            fonte="rascunho",
+            rascunho_salvo_em=rascunho.get("atualizado_em"),
+        )
+    else:
+        _carregar_resumo_no_form(
+            paciente_id,
+            atual,
+            versao_base=int(atual["versao"]) if atual else None,
+            fonte="atual",
+        )
+
+
+def _aplicar_base_resumo_pendente(paciente_id: int) -> None:
+    pendente = st.session_state.pop("resumo_base_pendente", None)
+    if not pendente or int(pendente.get("paciente_id") or 0) != int(paciente_id):
+        if pendente:
+            st.session_state["resumo_base_pendente"] = pendente
+        return
+    atual = database.obter_resumo_atual(int(paciente_id))
+    dados = pendente.get("dados") or {}
+    _carregar_resumo_no_form(
+        paciente_id,
+        dados,
+        versao_base=int(atual["versao"]) if atual else None,
+        fonte=f"versão {pendente.get('versao_origem')} como base",
+    )
+    # A base escolhida vira rascunho recuperável, nunca versão automática.
+    rascunho = database.salvar_rascunho_resumo(
+        int(paciente_id), dados, versao_base=st.session_state.get("resumo_versao_base")
+    )
+    st.session_state["resumo_rascunho_salvo_em"] = (
+        rascunho.get("atualizado_em") if rascunho else None
+    )
+
+
+def _abrir_prontuario_paciente(paciente_id: int, agenda_id: Optional[int] = None) -> None:
+    st.session_state["prontuario_paciente_id"] = int(paciente_id)
+    st.session_state["sel_paciente_prontuario"] = int(paciente_id)
+    st.session_state["prontuario_forcar_paciente"] = True
+    if agenda_id:
+        st.session_state["prontuario_agenda_id"] = int(agenda_id)
+        st.session_state.pop("registro_sessao_editando_id", None)
+    navegar_para("prontuarios")
+
+
+def _render_fila_pendencias_prontuario(pendencias: Dict[str, List[Dict[str, Any]]]) -> None:
+    resumos = pendencias.get("resumos") or []
+    sessoes = pendencias.get("sessoes_sem_registro") or []
+    if not resumos and not sessoes:
+        return
+    with st.expander(
+        f"Para quando der — {len(resumos)} resumão(ões) e {len(sessoes)} registro(s) de sessão",
+        expanded=False,
+    ):
+        for item in resumos:
+            c_nome, c_selo, c_btn = st.columns([2.5, 1.5, 1])
+            with c_nome:
+                st.write(item.get("paciente_nome") or "")
+            with c_selo:
+                st.caption(item.get("selo") or "atualizar quando der")
+            with c_btn:
+                if st.button(
+                    "Abrir",
+                    key=f"fila_resumo_{item['paciente_id']}",
+                    use_container_width=True,
+                ):
+                    _abrir_prontuario_paciente(int(item["paciente_id"]))
+        if sessoes:
+            st.caption("Sessões, faltas e cancelamentos ainda sem registro/anotação:")
+            rotulos = {
+                "sessao_sem_registro": "sessão sem registro",
+                "falta_sem_anotacao": "falta sem anotação",
+                "cancelamento_sem_anotacao": "cancelamento sem anotação",
+            }
+            for item in sessoes:
+                c_nome, c_info, c_btn = st.columns([2.5, 1.8, 1])
+                with c_nome:
+                    st.write(item.get("paciente_nome") or "")
+                with c_info:
+                    st.caption(
+                        f"{formatar_datahora_br(item.get('inicio_sessao'))} · "
+                        f"{rotulos.get(item.get('tipo_pendencia'), '')}"
+                    )
+                with c_btn:
+                    if st.button(
+                        "Registrar",
+                        key=f"fila_sessao_{item['agenda_id']}",
+                        use_container_width=True,
+                    ):
+                        _abrir_prontuario_paciente(
+                            int(item["paciente_id"]), agenda_id=int(item["agenda_id"])
+                        )
+
+
+def _render_aba_resumo(paciente: Dict[str, Any], pendencias: Dict[str, List[Dict[str, Any]]]) -> None:
+    pid = int(paciente["id"])
+    _aplicar_base_resumo_pendente(pid)
+    _inicializar_resumo_form(pid)
+    atual = database.obter_resumo_atual(pid)
+    estado = database.obter_estado_prontuario(pid)
+    rascunho = database.obter_rascunho_resumo(pid)
+
+    if any(int(i["paciente_id"]) == pid for i in (pendencias.get("resumos") or [])):
+        st.caption("atualizar quando der")
+    if atual:
+        st.caption(
+            f"Versão atual: {atual.get('versao')} · salva em "
+            f"{formatar_datahora_br(atual.get('criado_em'))}"
+        )
+    else:
+        st.caption("Resumão ainda não salvo. Pode preencher aos poucos e salvar parcial.")
+    fonte = st.session_state.get("resumo_fonte")
+    if fonte and fonte not in ("atual", "rascunho"):
+        st.info(f"Editando a partir da {fonte}. Nada vira versão nova até você apertar salvar.")
+    if rascunho:
+        c_info, c_descartar = st.columns([3, 1])
+        with c_info:
+            st.info(
+                "Rascunho salvo automaticamente em "
+                f"{formatar_datahora_br(rascunho.get('atualizado_em'))}. "
+                "Ele ainda não é uma versão do resumão."
+            )
+        with c_descartar:
+            if st.button("Descartar rascunho", key=f"descartar_rascunho_{pid}", use_container_width=True):
+                database.descartar_rascunho_resumo(pid)
+                st.session_state.pop("resumo_paciente_carregado", None)
+                st.toast("Rascunho descartado.", icon="🗑️")
+                st.rerun()
+
+    ultimo_fio = database.obter_ultimo_fio_sessao(pid)
+    for campo in database.CAMPOS_RESUMO:
+        if campo == "onde_paramos" and ultimo_fio:
+            fio = str(ultimo_fio.get("fio_proxima_sessao") or "")
+            st.caption(
+                f"Último fio registrado ({formatar_data_br(ultimo_fio.get('data_sessao'))}): {fio}"
+            )
+            chave_confirmar = f"confirmar_usar_fio_{pid}"
+            if st.session_state.get(chave_confirmar):
+                st.write("O campo “Onde paramos” já tem texto. Como quer usar o fio?")
+                c_sub, c_acr, c_can = st.columns(3)
+                with c_sub:
+                    if st.button("Substituir", key=f"fio_substituir_{pid}", use_container_width=True):
+                        st.session_state[_resumo_key(pid, campo)] = fio
+                        st.session_state.pop(chave_confirmar, None)
+                        _salvar_rascunho_resumo_callback(pid)
+                        st.rerun()
+                with c_acr:
+                    if st.button("Acrescentar", key=f"fio_acrescentar_{pid}", use_container_width=True):
+                        texto_atual = str(st.session_state.get(_resumo_key(pid, campo)) or "").rstrip()
+                        st.session_state[_resumo_key(pid, campo)] = (
+                            f"{texto_atual}\n{fio}" if texto_atual else fio
+                        )
+                        st.session_state.pop(chave_confirmar, None)
+                        _salvar_rascunho_resumo_callback(pid)
+                        st.rerun()
+                with c_can:
+                    if st.button("Cancelar", key=f"fio_cancelar_{pid}", use_container_width=True):
+                        st.session_state.pop(chave_confirmar, None)
+                        st.rerun()
+            elif st.button("Usar como base", key=f"usar_fio_base_{pid}"):
+                if str(st.session_state.get(_resumo_key(pid, campo)) or "").strip():
+                    st.session_state[chave_confirmar] = True
+                else:
+                    st.session_state[_resumo_key(pid, campo)] = fio
+                    _salvar_rascunho_resumo_callback(pid)
+                st.rerun()
+
+        orientacao = database.CAMPOS_RESUMO_ORIENTACOES.get(campo) or ""
+        st.text_area(
+            database.CAMPOS_RESUMO_ROTULOS[campo],
+            placeholder=orientacao or None,
+            help=orientacao or None,
+            height=110 if campo == database.CAMPO_RESUMO_LIVRE else 90,
+            key=_resumo_key(pid, campo),
+            on_change=_salvar_rascunho_resumo_callback,
+            args=(pid,),
+        )
+
+    valores = _coletar_resumo_form(pid)
+    st.caption(
+        f"Campos principais preenchidos: {database.completude_resumo(valores)} de 8. "
+        "Salvar parcial é permitido."
+    )
+    if st.button("Salvar nova versão", type="primary", key=f"salvar_resumo_{pid}"):
+        resultado = database.salvar_resumo(pid, valores)
+        st.session_state.pop("resumo_paciente_carregado", None)
+        if resultado.get("criou_versao"):
+            st.toast(f"Resumão salvo como versão {resultado.get('versao')}.", icon="📋")
+        else:
+            st.toast("Nada mudou desde a última versão; nenhuma versão nova foi criada.", icon="📋")
+        st.rerun()
+
+    st.divider()
+    if estado.get("legado_travado"):
+        st.caption("Migração concluída: o prontuário antigo está em somente leitura na aba Legado.")
+    elif atual:
+        chave_conf = f"confirmar_migracao_{pid}"
+        if st.session_state.get(chave_conf):
+            st.warning(
+                "Concluir a migração trava o prontuário antigo em somente leitura. "
+                "Você poderá destravar depois, se precisar."
+            )
+            c_sim, c_nao = st.columns(2)
+            with c_sim:
+                if st.button("Sim, concluir e travar o legado", type="primary", key=f"migracao_sim_{pid}", use_container_width=True):
+                    database.concluir_migracao_prontuario(pid)
+                    st.session_state.pop(chave_conf, None)
+                    st.toast("Migração concluída e legado travado.", icon="🔒")
+                    st.rerun()
+            with c_nao:
+                if st.button("Agora não", key=f"migracao_nao_{pid}", use_container_width=True):
+                    st.session_state.pop(chave_conf, None)
+                    st.rerun()
+        elif st.button("Concluir migração e travar o legado", key=f"concluir_migracao_{pid}"):
+            st.session_state[chave_conf] = True
+            st.rerun()
+
+
+def _limpar_form_registro_sessao(paciente_id: int) -> None:
+    prefixos = (f"reg_{int(paciente_id)}_", f"registro_agenda_sel_{int(paciente_id)}_")
+    for chave in list(st.session_state.keys()):
+        if chave.startswith(prefixos):
+            del st.session_state[chave]
+    st.session_state.pop("registro_sessao_editando_id", None)
+    st.session_state.pop("prontuario_agenda_id", None)
+
+
+def _render_aba_sessoes(paciente: Dict[str, Any], pendencias: Dict[str, List[Dict[str, Any]]]) -> None:
+    pid = int(paciente["id"])
+    agenda_atalho = st.session_state.get("prontuario_agenda_id")
+    if agenda_atalho:
+        st.info("Atalho da agenda aberto abaixo: confira os dados e registre quando quiser.")
+
+    pendentes_paciente = [
+        i for i in (pendencias.get("sessoes_sem_registro") or [])
+        if int(i["paciente_id"]) == pid
+    ]
+    if pendentes_paciente:
+        st.caption("Para quando der, ainda sem registro/anotação:")
+        for item in pendentes_paciente:
+            c_info, c_btn = st.columns([3, 1])
+            with c_info:
+                st.write(
+                    f"{formatar_datahora_br(item.get('inicio_sessao'))} · "
+                    f"{database.STATUS_CONSULTA_MAP.get(int(item.get('status_consulta') or 4), '')}"
+                )
+            with c_btn:
+                if st.button("Registrar", key=f"pend_sessao_{item['agenda_id']}", use_container_width=True):
+                    st.session_state["prontuario_agenda_id"] = int(item["agenda_id"])
+                    st.session_state.pop("registro_sessao_editando_id", None)
+                    _limpar_form_registro_sessao(pid)
+                    st.session_state["prontuario_agenda_id"] = int(item["agenda_id"])
+                    st.rerun()
+
+    editando_id = st.session_state.get("registro_sessao_editando_id")
+    registro_editando = (
+        database.obter_registro_sessao(int(editando_id)) if editando_id else None
+    )
+    if registro_editando and int(registro_editando.get("paciente_id") or 0) != pid:
+        registro_editando = None
+        editando_id = None
+
+    st.subheader("Editar registro" if registro_editando else "Novo registro")
+    agendas = [
+        a for a in database.listar_agendamentos(paciente_id=pid, incluir_aniversarios=False)
+        if int(a.get("tipo_consulta") or 1) != 4
+    ]
+    agendas = sorted(
+        agendas,
+        key=lambda a: str(a.get("inicio_sessao") or ""),
+        reverse=True,
+    )[:60]
+    mapa_agendas = {int(a["id"]): a for a in agendas}
+    opcoes_agenda: List[Optional[int]] = [None] + list(mapa_agendas.keys())
+    chave_agenda = f"registro_agenda_sel_{pid}_{editando_id or 'novo'}"
+    if chave_agenda not in st.session_state:
+        if registro_editando and registro_editando.get("agenda_id"):
+            st.session_state[chave_agenda] = int(registro_editando["agenda_id"])
+        elif agenda_atalho and int(agenda_atalho) in mapa_agendas:
+            st.session_state[chave_agenda] = int(agenda_atalho)
+        else:
+            st.session_state[chave_agenda] = None
+    agenda_sel = st.selectbox(
+        "Agendamento vinculado (opcional):",
+        options=opcoes_agenda,
+        format_func=lambda aid: (
+            "Registro manual, sem agendamento"
+            if aid is None
+            else (
+                f"{formatar_datahora_br(mapa_agendas[aid].get('inicio_sessao'))} · "
+                f"{database.STATUS_CONSULTA_MAP.get(int(mapa_agendas[aid].get('status_consulta') or 4), '')}"
+            )
+        ),
+        key=chave_agenda,
+    )
+    agenda_obj = mapa_agendas.get(int(agenda_sel)) if agenda_sel else None
+    existente_agenda = (
+        database.obter_registro_por_agenda(int(agenda_sel)) if agenda_sel else None
+    )
+    if existente_agenda and not registro_editando:
+        st.info("Esse agendamento já tem registro. Abrindo o existente evita duplicidade.")
+        if st.button("Abrir registro existente", key=f"abrir_existente_{agenda_sel}"):
+            st.session_state["registro_sessao_editando_id"] = int(existente_agenda["id"])
+            st.session_state.pop("prontuario_agenda_id", None)
+            st.rerun()
+
+    if registro_editando:
+        tipo_padrao = registro_editando.get("tipo_registro") or "sessao"
+        data_padrao = database._parse_dt(registro_editando.get("data_sessao")).date()
+    elif agenda_obj:
+        status_ag = int(agenda_obj.get("status_consulta") or 4)
+        tipo_padrao = {2: "falta", 3: "cancelamento"}.get(status_ag, "sessao")
+        data_padrao = database._parse_dt(agenda_obj.get("inicio_sessao")).date()
+    else:
+        tipo_padrao = "sessao"
+        data_padrao = date.today()
+    rotulos_tipo = {
+        "sessao": "Sessão realizada",
+        "falta": "Falta",
+        "cancelamento": "Cancelamento",
+    }
+    tipo_sel = st.radio(
+        "Tipo de registro:",
+        options=list(rotulos_tipo.keys()),
+        index=list(rotulos_tipo.keys()).index(tipo_padrao),
+        format_func=lambda t: rotulos_tipo[t],
+        horizontal=True,
+        key=f"reg_{pid}_{editando_id or 'novo'}_{agenda_sel or 'manual'}_tipo",
+    )
+    data_sel = st.date_input(
+        "Data:",
+        value=data_padrao,
+        format="DD/MM/YYYY",
+        key=f"reg_{pid}_{editando_id or 'novo'}_{agenda_sel or 'manual'}_data",
+    )
+
+    valores: Dict[str, Any] = {
+        "paciente_id": pid,
+        "agenda_id": int(agenda_sel) if agenda_sel else None,
+        "data_sessao": data_sel,
+        "tipo_registro": tipo_sel,
+    }
+    base_chave = f"reg_{pid}_{editando_id or 'novo'}"
+    if tipo_sel == "sessao":
+        for campo in database.CAMPOS_SESSAO:
+            orientacao = database.CAMPOS_SESSAO_ORIENTACOES.get(campo) or ""
+            valores[campo] = st.text_area(
+                database.CAMPOS_SESSAO_ROTULOS[campo],
+                value=str((registro_editando or {}).get(campo) or ""),
+                placeholder=orientacao or None,
+                help=orientacao or None,
+                height=80,
+                key=f"{base_chave}_{campo}",
+            )
+        valores["anotacao_livre"] = st.text_area(
+            database.CAMPOS_SESSAO_ROTULOS["anotacao_livre"],
+            value=str((registro_editando or {}).get("anotacao_livre") or ""),
+            height=60,
+            key=f"{base_chave}_anotacao_livre",
+        )
+        valores["levar_supervisao_terapia"] = st.checkbox(
+            "Levar para supervisão ou terapia",
+            value=bool(int((registro_editando or {}).get("levar_supervisao_terapia") or 0)),
+            key=f"{base_chave}_supervisao",
+        )
+    else:
+        valores["motivo_enquadre"] = st.text_area(
+            database.CAMPOS_SESSAO_ROTULOS["motivo_enquadre"],
+            value=str((registro_editando or {}).get("motivo_enquadre") or ""),
+            placeholder=database.CAMPOS_SESSAO_ORIENTACOES["motivo_enquadre"],
+            height=80,
+            key=f"{base_chave}_motivo_enquadre",
+        )
+
+    c_salvar, c_novo = st.columns(2)
+    with c_salvar:
+        if st.button(
+            "Salvar registro",
+            type="primary",
+            key=f"salvar_registro_{pid}_{editando_id or 'novo'}",
+            use_container_width=True,
+        ):
+            try:
+                if registro_editando:
+                    database.atualizar_registro_sessao(int(editando_id), valores)
+                    st.toast("Registro atualizado.", icon="📋")
+                else:
+                    criado = database.criar_registro_sessao(valores)
+                    if criado.get("ja_existia"):
+                        st.session_state["registro_sessao_editando_id"] = int(criado["id"])
+                        st.toast("Esse agendamento já tinha registro; abri o existente.", icon="📋")
+                        st.rerun()
+                    st.toast("Registro salvo.", icon="📋")
+                _limpar_form_registro_sessao(pid)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+    with c_novo:
+        if st.button("Novo registro manual", key=f"novo_registro_{pid}", use_container_width=True):
+            _limpar_form_registro_sessao(pid)
+            st.rerun()
+
+    st.divider()
+    apenas_supervisao = st.checkbox(
+        "Mostrar só os marcados para supervisão ou terapia",
+        key=f"filtro_supervisao_{pid}",
+    )
+    registros = database.listar_registros_sessao(
+        pid, apenas_supervisao_terapia=bool(apenas_supervisao)
+    )
+    if not registros:
+        st.caption("Nenhum registro por aqui ainda.")
+    for registro in registros:
+        titulo = (
+            f"{formatar_data_br(registro.get('data_sessao'))} · "
+            f"{rotulos_tipo.get(registro.get('tipo_registro'), registro.get('tipo_registro'))}"
+        )
+        if int(registro.get("levar_supervisao_terapia") or 0):
+            titulo += " · supervisão ou terapia"
+        with st.expander(titulo, expanded=False):
+            if registro.get("tipo_registro") == "sessao":
+                for campo in database.CAMPOS_SESSAO + ("anotacao_livre",):
+                    valor = str(registro.get(campo) or "").strip()
+                    if valor:
+                        st.markdown(f"**{database.CAMPOS_SESSAO_ROTULOS[campo]}**")
+                        st.text(valor)
+            else:
+                valor = str(registro.get("motivo_enquadre") or "").strip()
+                st.markdown(f"**{database.CAMPOS_SESSAO_ROTULOS['motivo_enquadre']}**")
+                st.text(valor or "—")
+            st.caption(
+                f"Criado em {formatar_datahora_br(registro.get('criado_em'))} · "
+                f"última edição em {formatar_datahora_br(registro.get('atualizado_em'))}"
+            )
+            c_editar, c_excluir = st.columns(2)
+            with c_editar:
+                if st.button("Editar", key=f"editar_registro_{registro['id']}", use_container_width=True):
+                    _limpar_form_registro_sessao(pid)
+                    st.session_state["registro_sessao_editando_id"] = int(registro["id"])
+                    st.rerun()
+            with c_excluir:
+                if st.button("Excluir", key=f"excluir_registro_{registro['id']}", use_container_width=True):
+                    st.session_state["confirmar_excluir_registro_id"] = int(registro["id"])
+                    st.rerun()
+            if st.session_state.get("confirmar_excluir_registro_id") == int(registro["id"]):
+                st.warning("Excluir este registro? Essa ação não tem desfazer.")
+                c_sim, c_nao = st.columns(2)
+                with c_sim:
+                    if st.button("Sim, excluir", type="primary", key=f"excluir_sim_{registro['id']}", use_container_width=True):
+                        database.excluir_registro_sessao(int(registro["id"]))
+                        st.session_state.pop("confirmar_excluir_registro_id", None)
+                        _limpar_form_registro_sessao(pid)
+                        st.toast("Registro excluído.", icon="🗑️")
+                        st.rerun()
+                with c_nao:
+                    if st.button("Cancelar", key=f"excluir_nao_{registro['id']}", use_container_width=True):
+                        st.session_state.pop("confirmar_excluir_registro_id", None)
+                        st.rerun()
+
+
+def _render_aba_historico(paciente: Dict[str, Any]) -> None:
+    pid = int(paciente["id"])
+    historico = database.listar_historico_resumos(pid)
+    if not historico:
+        st.caption("Nenhuma versão salva ainda.")
+        return
+    for versao in historico:
+        titulo = (
+            f"Versão {versao.get('versao')} · "
+            f"{formatar_datahora_br(versao.get('criado_em'))} · "
+            f"{database.completude_resumo(versao)} de 8 campos"
+        )
+        with st.expander(titulo, expanded=False):
+            for campo in database.CAMPOS_RESUMO:
+                valor = str(versao.get(campo) or "").strip()
+                if valor:
+                    st.markdown(f"**{database.CAMPOS_RESUMO_ROTULOS[campo]}**")
+                    st.text(valor)
+            if st.button(
+                "Usar esta versão como base",
+                key=f"usar_versao_base_{pid}_{versao['versao']}",
+            ):
+                st.session_state["resumo_base_pendente"] = {
+                    "paciente_id": pid,
+                    "versao_origem": int(versao["versao"]),
+                    "dados": {
+                        campo: str(versao.get(campo) or "")
+                        for campo in database.CAMPOS_RESUMO
+                    },
+                }
+                st.session_state.pop("resumo_paciente_carregado", None)
+                st.toast("Versão carregada como base na aba Resumão. Salve para virar versão nova.", icon="📋")
+                st.rerun()
+
+
+def _render_aba_legado(paciente: Dict[str, Any]) -> None:
+    pid = int(paciente["id"])
+    estado = database.obter_estado_prontuario(pid)
+    travado = bool(int(estado.get("legado_travado") or 0))
+    if travado:
+        st.info("Prontuário antigo em somente leitura, após a migração deste paciente.")
+        chave_conf = f"confirmar_destravar_{pid}"
+        if st.session_state.get(chave_conf):
+            st.warning("Destravar permite editar o prontuário antigo novamente.")
+            c_sim, c_nao = st.columns(2)
+            with c_sim:
+                if st.button("Sim, destravar", type="primary", key=f"destravar_sim_{pid}", use_container_width=True):
+                    database.destravar_legado_prontuario(pid)
+                    st.session_state.pop(chave_conf, None)
+                    st.toast("Legado destravado.", icon="🔓")
+                    st.rerun()
+            with c_nao:
+                if st.button("Cancelar", key=f"destravar_nao_{pid}", use_container_width=True):
+                    st.session_state.pop(chave_conf, None)
+                    st.rerun()
+        elif st.button("Destravar legado", key=f"destravar_legado_{pid}"):
+            st.session_state[chave_conf] = True
+            st.rerun()
+    else:
+        if estado.get("migrado_em"):
+            st.caption("Legado destravado para edição.")
+            if st.button("Travar legado novamente", key=f"travar_legado_{pid}"):
+                database.travar_legado_prontuario(pid)
+                st.toast("Legado travado em somente leitura.", icon="🔒")
+                st.rerun()
+        with st.popover("➕ Nova Página/Seção", use_container_width=False):
+            nome_nova_pag = st.text_input(
+                "Nome da seção:",
+                placeholder="Ex: Evolução / Laudo",
+                key=f"nova_pagina_legado_{pid}",
+            )
+            if st.button("Criar Seção", type="primary", key=f"criar_pagina_legado_{pid}"):
+                if nome_nova_pag.strip():
+                    try:
+                        database.criar_pagina_prontuario(pid, nome_nova_pag.strip())
+                        st.toast(f"✅ Seção '{nome_nova_pag}' adicionada ao prontuário!", icon="📋")
+                        st.rerun()
+                    except PermissionError as exc:
+                        st.error(str(exc))
+
+    paginas = database.listar_prontuarios_paciente(pid)
+    for pr in paginas:
+        c_pag, c_resumo, c_btn = st.columns([1.5, 3.8, 1.2])
+        with c_pag:
+            st.markdown(f"#### 📄 {pr['pagina']}")
+        with c_resumo:
+            texto_limpo = re.sub(r"<[^>]+>", " ", pr.get("conteudo") or "").strip()
+            if texto_limpo:
+                previa = texto_limpo[:160] + ("..." if len(texto_limpo) > 160 else "")
+                st.caption(previa)
+            else:
+                st.caption("*Sem anotações registradas nesta página.*")
+        with c_btn:
+            rotulo = "👁️ Abrir" if travado else "📝 Abrir / Editar"
+            if st.button(rotulo, key=f"btn_open_pront_{pr['id']}", type="primary", use_container_width=True):
+                modal_editar_prontuario(pr, legado_travado=travado)
+        st.divider()
+
 
 
 # ---------------------------------------------------------------------------
@@ -1698,6 +2340,26 @@ elif pag_atual == "pacientes":
     if filtro_ativo_pac == "Inativos":
         todos_pacientes = [p for p in todos_pacientes if int(p.get("ativo") or 1) == 2]
 
+    pendencias_pac = database.listar_pendencias_prontuario()
+    resumo_para_quando_der = {
+        int(i["paciente_id"]) for i in (pendencias_pac.get("resumos") or [])
+    }
+    registros_para_quando_der: Dict[int, int] = {}
+    for item_pend in pendencias_pac.get("sessoes_sem_registro") or []:
+        pid_pend = int(item_pend["paciente_id"])
+        registros_para_quando_der[pid_pend] = registros_para_quando_der.get(pid_pend, 0) + 1
+    if st.checkbox(
+        "Mostrar primeiro quem está para atualizar quando der",
+        key="pac_ordenar_pendencias_prontuario",
+    ):
+        todos_pacientes = sorted(
+            todos_pacientes,
+            key=lambda p: (
+                0 if int(p["id"]) in resumo_para_quando_der or registros_para_quando_der.get(int(p["id"])) else 1,
+                str(p.get("nome") or "").lower(),
+            ),
+        )
+
     with st.container(border=True):
         st.caption(f"**Total de pacientes cadastrados (listados): {len(todos_pacientes)}**")
 
@@ -1721,6 +2383,8 @@ elif pag_atual == "pacientes":
                             database.normalizar_forma_pagamento(p.get("tipo_pagamento") or "1"), "Mensal"
                         ),
                         "Valor da Sessão": formatar_moeda(p.get("valor_sessao")),
+                        "Resumão": "atualizar quando der" if int(p["id"]) in resumo_para_quando_der else "",
+                        "Registros para quando der": registros_para_quando_der.get(int(p["id"]), 0),
                     }
                 )
 
@@ -1773,6 +2437,8 @@ elif pag_atual == "pacientes":
             with ca3:
                 if st.button("📋 Abrir Prontuário", use_container_width=True, key="btn_pront_pac_sel"):
                     st.session_state["prontuario_paciente_id"] = int(pac_acao_id)
+                    st.session_state["sel_paciente_prontuario"] = int(pac_acao_id)
+                    st.session_state["prontuario_forcar_paciente"] = True
                     navegar_para("prontuarios")
             with ca4:
                 if st.button("🗑️ Excluir Paciente", use_container_width=True, key="btn_del_pac_sel"):
@@ -2040,63 +2706,62 @@ elif pag_atual == "pagamentos":
 
 
 # ===========================================================================
-# PÁGINA 5: PRONTUÁRIO (Prontuarios.razor)
+# PÁGINA 5: PRONTUÁRIO RESUMIDO + LEGADO
 # ===========================================================================
 elif pag_atual == "prontuarios":
     st.title("📋 Prontuário Clínico")
-    st.caption("Selecione o paciente para visualizar e editar as seções de Queixa, Entrevista e Sessões.")
+    st.caption("Resumão do caso, registro curto das sessões, histórico de versões e prontuário antigo preservado.")
 
     pacientes_pront = database.listar_pacientes(apenas_ativos=False)
     if not pacientes_pront:
         st.info("Nenhum paciente cadastrado. Cadastre um paciente na seção **Pacientes** para abrir seu prontuário.")
     else:
+        pendencias_pront = database.listar_pendencias_prontuario()
+        _render_fila_pendencias_prontuario(pendencias_pront)
+
         mapa_p_pront = {p["id"]: p for p in pacientes_pront}
         ids_p_pront = list(mapa_p_pront.keys())
         id_ini_pront = st.session_state.get("prontuario_paciente_id", ids_p_pront[0])
         if id_ini_pront not in ids_p_pront:
             id_ini_pront = ids_p_pront[0]
+        # O atalho da agenda precisa sobreviver à limpeza do formulário abaixo.
+        agenda_atalho_pagina = st.session_state.get("prontuario_agenda_id")
+        if st.session_state.pop("prontuario_forcar_paciente", False):
+            st.session_state["sel_paciente_prontuario"] = int(id_ini_pront)
+            st.session_state.pop("resumo_paciente_carregado", None)
+            _limpar_form_registro_sessao(int(id_ini_pront))
+            if agenda_atalho_pagina:
+                st.session_state["prontuario_agenda_id"] = int(agenda_atalho_pagina)
 
         with st.container(border=True):
-            c_sel_p, c_nova_aba = st.columns([3, 1.2])
-            with c_sel_p:
-                pac_pront_id = st.selectbox(
-                    "👤 Paciente:",
-                    options=ids_p_pront,
-                    index=ids_p_pront.index(id_ini_pront),
-                    format_func=lambda pid: f"{mapa_p_pront[pid]['nome']} ({'Ativo' if mapa_p_pront[pid].get('ativo') == 1 else 'Inativo'})",
-                    key="sel_paciente_prontuario",
-                )
-                st.session_state["prontuario_paciente_id"] = pac_pront_id
-            with c_nova_aba:
-                with st.popover("➕ Nova Página/Seção", use_container_width=True):
-                    nome_nova_pag = st.text_input("Nome da seção:", placeholder="Ex: Evolução / Laudo")
-                    if st.button("Criar Seção", type="primary", use_container_width=True):
-                        if nome_nova_pag.strip():
-                            database.criar_pagina_prontuario(int(pac_pront_id), nome_nova_pag.strip())
-                            st.toast(f"✅ Seção '{nome_nova_pag}' adicionada ao prontuário!", icon="📋")
-                            st.rerun()
+            pac_pront_id = st.selectbox(
+                "👤 Paciente:",
+                options=ids_p_pront,
+                index=ids_p_pront.index(id_ini_pront),
+                format_func=lambda pid: f"{mapa_p_pront[pid]['nome']} ({'Ativo' if mapa_p_pront[pid].get('ativo') == 1 else 'Inativo'})",
+                key="sel_paciente_prontuario",
+            )
+            if int(pac_pront_id) != int(st.session_state.get("prontuario_paciente_id") or pac_pront_id):
+                st.session_state.pop("prontuario_agenda_id", None)
+                st.session_state.pop("registro_sessao_editando_id", None)
+            st.session_state["prontuario_paciente_id"] = int(pac_pront_id)
+            if agenda_atalho_pagina and int(pac_pront_id) == int(id_ini_pront):
+                st.session_state["prontuario_agenda_id"] = int(agenda_atalho_pagina)
 
-        paginas_pront = database.listar_prontuarios_paciente(int(pac_pront_id))
         pac_atual_obj = mapa_p_pront[pac_pront_id]
-
-        with st.container(border=True):
-            st.subheader(f"📂 Páginas do Prontuário — {pac_atual_obj['nome']}")
-
-            for pr in paginas_pront:
-                c_pag, c_resumo, c_btn = st.columns([1.5, 3.8, 1.2])
-                with c_pag:
-                    st.markdown(f"#### 📄 {pr['pagina']}")
-                with c_resumo:
-                    texto_limpo = re.sub(r"<[^>]+>", " ", pr.get("conteudo") or "").strip()
-                    if texto_limpo:
-                        previa = texto_limpo[:160] + ("..." if len(texto_limpo) > 160 else "")
-                        st.caption(previa)
-                    else:
-                        st.caption("*Sem anotações registradas nesta página.*")
-                with c_btn:
-                    if st.button("📝 Abrir / Editar", key=f"btn_open_pront_{pr['id']}", type="primary", use_container_width=True):
-                        modal_editar_prontuario(pr)
-                st.divider()
+        if st.session_state.get("prontuario_agenda_id"):
+            st.info("Atalho da agenda pronto: abra a aba **Sessões** para registrar ou anotar.")
+        aba_resumo, aba_sessoes, aba_historico, aba_legado = st.tabs(
+            ["Resumão", "Sessões", "Histórico", "Legado"]
+        )
+        with aba_resumo:
+            _render_aba_resumo(pac_atual_obj, pendencias_pront)
+        with aba_sessoes:
+            _render_aba_sessoes(pac_atual_obj, pendencias_pront)
+        with aba_historico:
+            _render_aba_historico(pac_atual_obj)
+        with aba_legado:
+            _render_aba_legado(pac_atual_obj)
 
 
 # ---------------------------------------------------------------------------

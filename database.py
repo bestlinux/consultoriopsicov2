@@ -133,6 +133,70 @@ MESES_MAP = {
 
 PAGINAS_PRONTUARIO_PADRAO = ["Queixa", "Entrevista", "Sessões"]
 
+# Prontuário resumido (fase 1 aprovada em 21/12/2026)
+CAMPOS_RESUMO_PRINCIPAIS = (
+    "quem_e_desde_quando",
+    "demanda_inicial",
+    "o_que_mudou",
+    "tema_que_retorna",
+    "relacao_enquadre",
+    "fatos_importantes",
+    "onde_paramos",
+    "o_que_pensar_depois",
+)
+CAMPO_RESUMO_LIVRE = "o_que_nao_coube_nos_campos"
+CAMPOS_RESUMO = CAMPOS_RESUMO_PRINCIPAIS + (CAMPO_RESUMO_LIVRE,)
+
+CAMPOS_RESUMO_ROTULOS = {
+    "quem_e_desde_quando": "Quem é / desde quando",
+    "demanda_inicial": "Demanda inicial",
+    "o_que_mudou": "O que mudou até aqui",
+    "tema_que_retorna": "Tema que retorna",
+    "relacao_enquadre": "Relação e enquadre",
+    "fatos_importantes": "Fatos importantes",
+    "onde_paramos": "Onde paramos",
+    "o_que_pensar_depois": "O que pensar depois",
+    "o_que_nao_coube_nos_campos": "O que não coube nos campos",
+}
+
+CAMPOS_RESUMO_ORIENTACOES = {
+    "quem_e_desde_quando": "Quem é a pessoa, contexto básico e desde quando está em atendimento.",
+    "demanda_inicial": "O que trouxe a pessoa e o que ela pediu no início.",
+    "o_que_mudou": "Mudanças percebidas desde o início, sem recontar tudo.",
+    "tema_que_retorna": "O tema, cena ou posição que volta nas sessões.",
+    "relacao_enquadre": "Como está a relação, frequência, faltas, atrasos, pagamento, pedidos e como você se sente na relação.",
+    "fatos_importantes": "Fatos relevantes da história e do tratamento, separados de hipótese.",
+    "onde_paramos": "Última sessão: tema, uma fala que ficou e o fio para a próxima.",
+    "o_que_pensar_depois": "Uma pergunta do caso e, se houver, uma leitura curta que dialogue com ela. Hipótese marcada como hipótese.",
+    # Escrita livre: propositalmente sem orientação.
+    "o_que_nao_coube_nos_campos": "",
+}
+
+CAMPOS_SESSAO = (
+    "o_que_apareceu_hoje",
+    "fala_cena_que_ficou",
+    "como_me_senti",
+    "fio_proxima_sessao",
+)
+CAMPOS_SESSAO_ROTULOS = {
+    "o_que_apareceu_hoje": "O que apareceu hoje",
+    "fala_cena_que_ficou": "Uma fala ou cena que ficou",
+    "como_me_senti": "Como eu me senti",
+    "fio_proxima_sessao": "Fio para a próxima sessão",
+    "anotacao_livre": "Anotação livre",
+    "motivo_enquadre": "Motivo / enquadre",
+}
+CAMPOS_SESSAO_ORIENTACOES = {
+    "o_que_apareceu_hoje": "Tema e afetos em uma frase.",
+    "fala_cena_que_ficou": "A fala ou cena que merece ficar registrada.",
+    "como_me_senti": "O que tocou você, em uma frase.",
+    "fio_proxima_sessao": "Por onde retomar.",
+    "anotacao_livre": "",
+    "motivo_enquadre": "Motivo e qualquer efeito no enquadre, em poucas palavras.",
+}
+TIPOS_REGISTRO_SESSAO = ("sessao", "falta", "cancelamento")
+DIAS_RESUMO_ATUALIZAR_QUANDO_DER = 90
+
 
 # ---------------------------------------------------------------------------
 # CAMADA DE CONEXÃO SQLITE LOCAL + SUPORTE HÍBRIDO TURSO CLOUD
@@ -386,6 +450,69 @@ def executar_sql(
 # ---------------------------------------------------------------------------
 # INICIALIZAÇÃO DO BANCO DE DADOS E MIGRAÇÕES
 # ---------------------------------------------------------------------------
+def _ddl_prontuario_resumido() -> List[str]:
+    """DDL idempotente das tabelas da fase 1, compartilhado por SQLite e Turso."""
+    campos_resumo_sql = ",\n            ".join(
+        f"{campo} TEXT DEFAULT ''" for campo in CAMPOS_RESUMO
+    )
+    return [
+        f"""
+        CREATE TABLE IF NOT EXISTS prontuario_resumos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paciente_id INTEGER NOT NULL,
+            versao INTEGER NOT NULL,
+            {campos_resumo_sql},
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (paciente_id, versao),
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE CASCADE
+        );
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS prontuario_resumo_rascunhos (
+            paciente_id INTEGER PRIMARY KEY,
+            versao_base INTEGER,
+            {campos_resumo_sql},
+            atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE CASCADE
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS registros_sessao (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paciente_id INTEGER NOT NULL,
+            agenda_id INTEGER UNIQUE,
+            data_sessao TEXT NOT NULL,
+            tipo_registro TEXT NOT NULL DEFAULT 'sessao',
+            o_que_apareceu_hoje TEXT DEFAULT '',
+            fala_cena_que_ficou TEXT DEFAULT '',
+            como_me_senti TEXT DEFAULT '',
+            fio_proxima_sessao TEXT DEFAULT '',
+            anotacao_livre TEXT DEFAULT '',
+            levar_supervisao_terapia INTEGER NOT NULL DEFAULT 0,
+            motivo_enquadre TEXT DEFAULT '',
+            criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE CASCADE,
+            FOREIGN KEY (agenda_id) REFERENCES agendas(id) ON DELETE SET NULL
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS prontuario_estado (
+            paciente_id INTEGER PRIMARY KEY,
+            migrado_em TEXT,
+            legado_travado INTEGER NOT NULL DEFAULT 0,
+            travado_em TEXT,
+            destravado_em TEXT,
+            atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (paciente_id) REFERENCES pacientes(id) ON DELETE CASCADE
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_prontuario_resumos_paciente ON prontuario_resumos(paciente_id, versao DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_registros_sessao_paciente ON registros_sessao(paciente_id, data_sessao DESC, id DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_registros_sessao_supervisao ON registros_sessao(paciente_id, levar_supervisao_terapia);",
+    ]
+
+
 def init_db(db_path: str = DB_DEFAULT_PATH, force: bool = False) -> None:
     """
     Cria todas as tabelas do Consultório no SQLite caso não existam:
@@ -393,6 +520,8 @@ def init_db(db_path: str = DB_DEFAULT_PATH, force: bool = False) -> None:
     - agendas
     - pagamentos
     - prontuarios
+    - prontuario_resumos / prontuario_resumo_rascunhos
+    - registros_sessao / prontuario_estado
     - tarefas
     - usuarios
     """
@@ -489,7 +618,7 @@ def init_db(db_path: str = DB_DEFAULT_PATH, force: bool = False) -> None:
         "CREATE INDEX IF NOT EXISTS idx_agendas_paciente ON agendas(paciente_id);",
         "CREATE INDEX IF NOT EXISTS idx_pagamentos_pac_ano_mes ON pagamentos(paciente_id, ano, mes);",
         "CREATE INDEX IF NOT EXISTS idx_prontuarios_paciente ON prontuarios(paciente_id);",
-    ]
+    ] + _ddl_prontuario_resumido()
 
     for stmt in ddl_statements:
         executar_sql(stmt, db_path=db_path)
@@ -653,6 +782,8 @@ def _garantir_prontuarios_iniciais(paciente_id: int, db_path: str = DB_DEFAULT_P
     Ao criar um paciente, cria automaticamente as 3 páginas de Prontuário:
     'Queixa', 'Entrevista', 'Sessões'.
     """
+    if legado_prontuario_travado(paciente_id, db_path=db_path):
+        return
     res = executar_sql(
         "SELECT pagina FROM prontuarios WHERE paciente_id = ?",
         [paciente_id],
@@ -815,10 +946,18 @@ def atualizar_paciente(paciente_id: int, dados: Dict[str, Any], db_path: str = D
 
 
 def excluir_paciente(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> bool:
-    """Exclui um paciente e seus prontuários/aniversários."""
-    executar_sql("DELETE FROM prontuarios WHERE paciente_id = ?", [int(paciente_id)], db_path=db_path)
-    executar_sql("DELETE FROM agendas WHERE paciente_id = ? AND tipo_consulta = 4", [int(paciente_id)], db_path=db_path)
-    executar_sql("DELETE FROM pacientes WHERE id = ?", [int(paciente_id)], db_path=db_path)
+    """Exclui um paciente, seus prontuários (legado e resumido) e aniversários."""
+    pid = int(paciente_id)
+    for tabela in (
+        "registros_sessao",
+        "prontuario_resumo_rascunhos",
+        "prontuario_resumos",
+        "prontuario_estado",
+        "prontuarios",
+    ):
+        executar_sql(f"DELETE FROM {tabela} WHERE paciente_id = ?", [pid], db_path=db_path)
+    executar_sql("DELETE FROM agendas WHERE paciente_id = ? AND tipo_consulta = 4", [pid], db_path=db_path)
+    executar_sql("DELETE FROM pacientes WHERE id = ?", [pid], db_path=db_path)
     return True
 
 
@@ -1289,6 +1428,13 @@ def listar_prontuarios_paciente(paciente_id: int, db_path: str = DB_DEFAULT_PATH
 
 
 def atualizar_prontuario(prontuario_id: int, pagina: str, conteudo: str, db_path: str = DB_DEFAULT_PATH) -> bool:
+    res_dono = executar_sql(
+        "SELECT paciente_id FROM prontuarios WHERE id = ?",
+        [int(prontuario_id)],
+        db_path=db_path,
+    )
+    if res_dono.rows and legado_prontuario_travado(int(res_dono.rows[0]["paciente_id"]), db_path=db_path):
+        raise PermissionError("Prontuário antigo em somente leitura. Destrave o legado para editar.")
     executar_sql(
         """
         UPDATE prontuarios
@@ -1302,12 +1448,505 @@ def atualizar_prontuario(prontuario_id: int, pagina: str, conteudo: str, db_path
 
 
 def criar_pagina_prontuario(paciente_id: int, pagina: str, conteudo: str = "", db_path: str = DB_DEFAULT_PATH) -> int:
+    if legado_prontuario_travado(int(paciente_id), db_path=db_path):
+        raise PermissionError("Prontuário antigo em somente leitura. Destrave o legado para editar.")
     res = executar_sql(
         "INSERT INTO prontuarios (paciente_id, pagina, conteudo) VALUES (?, ?, ?)",
         [int(paciente_id), pagina.strip(), conteudo or ""],
         db_path=db_path,
     )
     return int(res.last_insert_rowid or 0)
+
+# ---------------------------------------------------------------------------
+# PRONTUÁRIO RESUMIDO (FASE 1): RESUMÃO, RASCUNHO, SESSÕES E PENDÊNCIAS
+# ---------------------------------------------------------------------------
+def _normalizar_campos_texto(dados: Optional[Dict[str, Any]], campos: Tuple[str, ...]) -> Dict[str, str]:
+    dados = dados or {}
+    return {campo: str(dados.get(campo) or "") for campo in campos}
+
+
+def _agora_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def completude_resumo(resumo: Optional[Dict[str, Any]]) -> int:
+    """Quantos dos 8 campos principais estão preenchidos (escrita livre não conta)."""
+    resumo = resumo or {}
+    return sum(1 for campo in CAMPOS_RESUMO_PRINCIPAIS if str(resumo.get(campo) or "").strip())
+
+
+def obter_resumo_atual(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> Optional[Dict[str, Any]]:
+    res = executar_sql(
+        """
+        SELECT * FROM prontuario_resumos
+        WHERE paciente_id = ?
+        ORDER BY versao DESC
+        LIMIT 1
+        """,
+        [int(paciente_id)],
+        db_path=db_path,
+    )
+    return _row_to_dict(res.rows[0]) if res.rows else None
+
+
+def listar_historico_resumos(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> List[Dict[str, Any]]:
+    """Versões do resumão, da mais recente para a mais antiga."""
+    res = executar_sql(
+        """
+        SELECT * FROM prontuario_resumos
+        WHERE paciente_id = ?
+        ORDER BY versao DESC
+        """,
+        [int(paciente_id)],
+        db_path=db_path,
+    )
+    return [_row_to_dict(r) for r in res.rows]
+
+
+def salvar_resumo(
+    paciente_id: int,
+    dados: Dict[str, Any],
+    db_path: str = DB_DEFAULT_PATH,
+) -> Dict[str, Any]:
+    """
+    Salva o resumão criando nova versão somente se algo mudou.
+    Salvar parcial é permitido; nenhum campo clínico é obrigatório.
+    Retorna {criou_versao, versao, resumo}.
+    """
+    pid = int(paciente_id)
+    campos = _normalizar_campos_texto(dados, CAMPOS_RESUMO)
+    atual = obter_resumo_atual(pid, db_path=db_path)
+    campos_atuais = _normalizar_campos_texto(atual, CAMPOS_RESUMO)
+    if campos == campos_atuais:
+        descartar_rascunho_resumo(pid, db_path=db_path)
+        return {
+            "criou_versao": False,
+            "versao": int(atual["versao"]) if atual else None,
+            "resumo": atual,
+        }
+
+    nova_versao = int(atual["versao"]) + 1 if atual else 1
+    colunas = ", ".join(CAMPOS_RESUMO)
+    placeholders = ", ".join(["?"] * len(CAMPOS_RESUMO))
+    executar_sql(
+        f"""
+        INSERT INTO prontuario_resumos (paciente_id, versao, {colunas}, criado_em)
+        VALUES (?, ?, {placeholders}, ?)
+        """,
+        [pid, nova_versao] + [campos[c] for c in CAMPOS_RESUMO] + [_agora_str()],
+        db_path=db_path,
+    )
+    descartar_rascunho_resumo(pid, db_path=db_path)
+    return {
+        "criou_versao": True,
+        "versao": nova_versao,
+        "resumo": obter_resumo_atual(pid, db_path=db_path),
+    }
+
+
+def obter_rascunho_resumo(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> Optional[Dict[str, Any]]:
+    res = executar_sql(
+        "SELECT * FROM prontuario_resumo_rascunhos WHERE paciente_id = ?",
+        [int(paciente_id)],
+        db_path=db_path,
+    )
+    return _row_to_dict(res.rows[0]) if res.rows else None
+
+
+def salvar_rascunho_resumo(
+    paciente_id: int,
+    dados: Dict[str, Any],
+    versao_base: Optional[int] = None,
+    db_path: str = DB_DEFAULT_PATH,
+) -> Optional[Dict[str, Any]]:
+    """
+    Salva o rascunho automático do resumão. Rascunho não é versão.
+    Se o texto voltar a ser igual ao resumão atual, o rascunho é removido.
+    """
+    pid = int(paciente_id)
+    campos = _normalizar_campos_texto(dados, CAMPOS_RESUMO)
+    atual = obter_resumo_atual(pid, db_path=db_path)
+    if campos == _normalizar_campos_texto(atual, CAMPOS_RESUMO):
+        descartar_rascunho_resumo(pid, db_path=db_path)
+        return None
+    if versao_base is None:
+        versao_base = int(atual["versao"]) if atual else None
+    colunas = ", ".join(CAMPOS_RESUMO)
+    placeholders = ", ".join(["?"] * len(CAMPOS_RESUMO))
+    atualizacoes = ", ".join(f"{c} = excluded.{c}" for c in CAMPOS_RESUMO)
+    executar_sql(
+        f"""
+        INSERT INTO prontuario_resumo_rascunhos
+            (paciente_id, versao_base, {colunas}, atualizado_em)
+        VALUES (?, ?, {placeholders}, ?)
+        ON CONFLICT(paciente_id) DO UPDATE SET
+            versao_base = excluded.versao_base,
+            {atualizacoes},
+            atualizado_em = excluded.atualizado_em
+        """,
+        [pid, versao_base] + [campos[c] for c in CAMPOS_RESUMO] + [_agora_str()],
+        db_path=db_path,
+    )
+    return obter_rascunho_resumo(pid, db_path=db_path)
+
+
+def descartar_rascunho_resumo(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> bool:
+    res = executar_sql(
+        "DELETE FROM prontuario_resumo_rascunhos WHERE paciente_id = ?",
+        [int(paciente_id)],
+        db_path=db_path,
+    )
+    return bool(res.rows_affected)
+
+
+def obter_estado_prontuario(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> Dict[str, Any]:
+    try:
+        res = executar_sql(
+            "SELECT * FROM prontuario_estado WHERE paciente_id = ?",
+            [int(paciente_id)],
+            db_path=db_path,
+        )
+    except Exception:
+        res = None
+    if res is not None and res.rows:
+        return _row_to_dict(res.rows[0])
+    return {
+        "paciente_id": int(paciente_id),
+        "migrado_em": None,
+        "legado_travado": 0,
+        "travado_em": None,
+        "destravado_em": None,
+        "atualizado_em": None,
+    }
+
+
+def legado_prontuario_travado(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> bool:
+    return bool(int(obter_estado_prontuario(paciente_id, db_path=db_path).get("legado_travado") or 0))
+
+
+def _salvar_estado_prontuario(
+    paciente_id: int,
+    migrado_em: Optional[str],
+    legado_travado: bool,
+    travado_em: Optional[str],
+    destravado_em: Optional[str],
+    db_path: str = DB_DEFAULT_PATH,
+) -> Dict[str, Any]:
+    executar_sql(
+        """
+        INSERT INTO prontuario_estado
+            (paciente_id, migrado_em, legado_travado, travado_em, destravado_em, atualizado_em)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(paciente_id) DO UPDATE SET
+            migrado_em = excluded.migrado_em,
+            legado_travado = excluded.legado_travado,
+            travado_em = excluded.travado_em,
+            destravado_em = excluded.destravado_em,
+            atualizado_em = excluded.atualizado_em
+        """,
+        [
+            int(paciente_id),
+            migrado_em,
+            1 if legado_travado else 0,
+            travado_em,
+            destravado_em,
+            _agora_str(),
+        ],
+        db_path=db_path,
+    )
+    return obter_estado_prontuario(paciente_id, db_path=db_path)
+
+
+def concluir_migracao_prontuario(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> Dict[str, Any]:
+    """
+    Conclui a migração por ação explícita e trava o legado em somente leitura.
+    Exige que já exista um resumão salvo.
+    """
+    pid = int(paciente_id)
+    if obter_resumo_atual(pid, db_path=db_path) is None:
+        raise ValueError("Salve o resumão antes de concluir a migração e travar o legado.")
+    estado = obter_estado_prontuario(pid, db_path=db_path)
+    agora = _agora_str()
+    return _salvar_estado_prontuario(
+        pid,
+        migrado_em=estado.get("migrado_em") or agora,
+        legado_travado=True,
+        travado_em=agora,
+        destravado_em=estado.get("destravado_em"),
+        db_path=db_path,
+    )
+
+
+def destravar_legado_prontuario(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> Dict[str, Any]:
+    pid = int(paciente_id)
+    estado = obter_estado_prontuario(pid, db_path=db_path)
+    return _salvar_estado_prontuario(
+        pid,
+        migrado_em=estado.get("migrado_em"),
+        legado_travado=False,
+        travado_em=estado.get("travado_em"),
+        destravado_em=_agora_str(),
+        db_path=db_path,
+    )
+
+
+def travar_legado_prontuario(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> Dict[str, Any]:
+    pid = int(paciente_id)
+    estado = obter_estado_prontuario(pid, db_path=db_path)
+    agora = _agora_str()
+    return _salvar_estado_prontuario(
+        pid,
+        migrado_em=estado.get("migrado_em") or agora,
+        legado_travado=True,
+        travado_em=agora,
+        destravado_em=estado.get("destravado_em"),
+        db_path=db_path,
+    )
+
+
+def _normalizar_data_sessao(valor: Any) -> str:
+    if isinstance(valor, datetime):
+        return valor.strftime("%Y-%m-%d")
+    if isinstance(valor, date):
+        return valor.strftime("%Y-%m-%d")
+    s = str(valor or "").strip().replace("T", " ")
+    if not s:
+        return date.today().strftime("%Y-%m-%d")
+    return s[:10]
+
+
+def _preparar_dados_registro(dados: Dict[str, Any]) -> Dict[str, Any]:
+    tipo = str(dados.get("tipo_registro") or "sessao").strip().lower()
+    if tipo not in TIPOS_REGISTRO_SESSAO:
+        raise ValueError(f"Tipo de registro inválido: {tipo}")
+    preparado: Dict[str, Any] = {
+        "paciente_id": int(dados["paciente_id"]),
+        "agenda_id": int(dados["agenda_id"]) if dados.get("agenda_id") else None,
+        "data_sessao": _normalizar_data_sessao(dados.get("data_sessao")),
+        "tipo_registro": tipo,
+    }
+    if tipo == "sessao":
+        for campo in CAMPOS_SESSAO:
+            preparado[campo] = str(dados.get(campo) or "")
+        preparado["anotacao_livre"] = str(dados.get("anotacao_livre") or "")
+        preparado["levar_supervisao_terapia"] = 1 if dados.get("levar_supervisao_terapia") else 0
+        preparado["motivo_enquadre"] = ""
+    else:
+        # Falta/cancelamento: um campo só, sem exigir os 4 campos da sessão.
+        for campo in CAMPOS_SESSAO:
+            preparado[campo] = ""
+        preparado["anotacao_livre"] = ""
+        preparado["levar_supervisao_terapia"] = 0
+        preparado["motivo_enquadre"] = str(dados.get("motivo_enquadre") or "")
+    return preparado
+
+
+def obter_registro_sessao(registro_id: int, db_path: str = DB_DEFAULT_PATH) -> Optional[Dict[str, Any]]:
+    res = executar_sql(
+        "SELECT * FROM registros_sessao WHERE id = ?",
+        [int(registro_id)],
+        db_path=db_path,
+    )
+    return _row_to_dict(res.rows[0]) if res.rows else None
+
+
+def obter_registro_por_agenda(agenda_id: int, db_path: str = DB_DEFAULT_PATH) -> Optional[Dict[str, Any]]:
+    res = executar_sql(
+        "SELECT * FROM registros_sessao WHERE agenda_id = ?",
+        [int(agenda_id)],
+        db_path=db_path,
+    )
+    return _row_to_dict(res.rows[0]) if res.rows else None
+
+
+def criar_registro_sessao(dados: Dict[str, Any], db_path: str = DB_DEFAULT_PATH) -> Dict[str, Any]:
+    """
+    Cria registro de sessão/falta/cancelamento.
+    Se o agendamento já tiver registro, devolve o existente com ja_existia=True,
+    sem duplicar — a UI leva a usuária para editar o existente.
+    """
+    preparado = _preparar_dados_registro(dados)
+    if preparado["agenda_id"]:
+        existente = obter_registro_por_agenda(preparado["agenda_id"], db_path=db_path)
+        if existente:
+            existente["ja_existia"] = True
+            return existente
+        ag = obter_agendamento_por_id(preparado["agenda_id"], db_path=db_path)
+        if ag and ag.get("paciente_id") and int(ag["paciente_id"]) != preparado["paciente_id"]:
+            raise ValueError("O agendamento pertence a outro paciente.")
+    colunas = (
+        "paciente_id", "agenda_id", "data_sessao", "tipo_registro",
+        "o_que_apareceu_hoje", "fala_cena_que_ficou", "como_me_senti",
+        "fio_proxima_sessao", "anotacao_livre", "levar_supervisao_terapia",
+        "motivo_enquadre",
+    )
+    res = executar_sql(
+        f"""
+        INSERT INTO registros_sessao ({", ".join(colunas)}, criado_em, atualizado_em)
+        VALUES ({", ".join(["?"] * len(colunas))}, ?, ?)
+        """,
+        [preparado[c] for c in colunas] + [_agora_str(), _agora_str()],
+        db_path=db_path,
+    )
+    registro = obter_registro_sessao(int(res.last_insert_rowid or 0), db_path=db_path) or {}
+    registro["ja_existia"] = False
+    return registro
+
+
+def atualizar_registro_sessao(
+    registro_id: int,
+    dados: Dict[str, Any],
+    db_path: str = DB_DEFAULT_PATH,
+) -> Dict[str, Any]:
+    existente = obter_registro_sessao(registro_id, db_path=db_path)
+    if not existente:
+        raise ValueError("Registro de sessão não encontrado.")
+    mesclado = dict(existente)
+    mesclado.update(dados or {})
+    preparado = _preparar_dados_registro(mesclado)
+    if preparado["agenda_id"]:
+        outro = obter_registro_por_agenda(preparado["agenda_id"], db_path=db_path)
+        if outro and int(outro["id"]) != int(registro_id):
+            raise ValueError("Já existe um registro para esse agendamento.")
+    executar_sql(
+        """
+        UPDATE registros_sessao SET
+            paciente_id = ?, agenda_id = ?, data_sessao = ?, tipo_registro = ?,
+            o_que_apareceu_hoje = ?, fala_cena_que_ficou = ?, como_me_senti = ?,
+            fio_proxima_sessao = ?, anotacao_livre = ?,
+            levar_supervisao_terapia = ?, motivo_enquadre = ?,
+            atualizado_em = ?
+        WHERE id = ?
+        """,
+        [
+            preparado["paciente_id"], preparado["agenda_id"], preparado["data_sessao"],
+            preparado["tipo_registro"], preparado["o_que_apareceu_hoje"],
+            preparado["fala_cena_que_ficou"], preparado["como_me_senti"],
+            preparado["fio_proxima_sessao"], preparado["anotacao_livre"],
+            preparado["levar_supervisao_terapia"], preparado["motivo_enquadre"],
+            _agora_str(), int(registro_id),
+        ],
+        db_path=db_path,
+    )
+    return obter_registro_sessao(registro_id, db_path=db_path) or {}
+
+
+def excluir_registro_sessao(registro_id: int, db_path: str = DB_DEFAULT_PATH) -> bool:
+    res = executar_sql(
+        "DELETE FROM registros_sessao WHERE id = ?",
+        [int(registro_id)],
+        db_path=db_path,
+    )
+    return bool(res.rows_affected)
+
+
+def listar_registros_sessao(
+    paciente_id: int,
+    apenas_supervisao_terapia: bool = False,
+    tipo_registro: Optional[str] = None,
+    db_path: str = DB_DEFAULT_PATH,
+) -> List[Dict[str, Any]]:
+    sql = "SELECT * FROM registros_sessao WHERE paciente_id = ?"
+    params: List[Any] = [int(paciente_id)]
+    if apenas_supervisao_terapia:
+        sql += " AND levar_supervisao_terapia = 1"
+    if tipo_registro:
+        sql += " AND tipo_registro = ?"
+        params.append(str(tipo_registro))
+    sql += " ORDER BY data_sessao DESC, id DESC"
+    res = executar_sql(sql, params, db_path=db_path)
+    return [_row_to_dict(r) for r in res.rows]
+
+
+def obter_ultimo_fio_sessao(paciente_id: int, db_path: str = DB_DEFAULT_PATH) -> Optional[Dict[str, Any]]:
+    """Último registro de sessão realizada com fio preenchido, para 'usar como base'."""
+    res = executar_sql(
+        """
+        SELECT * FROM registros_sessao
+        WHERE paciente_id = ?
+          AND tipo_registro = 'sessao'
+          AND TRIM(COALESCE(fio_proxima_sessao, '')) <> ''
+        ORDER BY data_sessao DESC, id DESC
+        LIMIT 1
+        """,
+        [int(paciente_id)],
+        db_path=db_path,
+    )
+    return _row_to_dict(res.rows[0]) if res.rows else None
+
+
+def listar_pendencias_prontuario(
+    agora: Optional[datetime] = None,
+    dias: int = DIAS_RESUMO_ATUALIZAR_QUANDO_DER,
+    db_path: str = DB_DEFAULT_PATH,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Fila discreta de pendências, sem conteúdo clínico:
+    - resumões de pacientes ativos sem resumão ou sem atualizar há mais de `dias`;
+    - agendamentos passados atendidos sem registro e faltas/cancelamentos sem anotação.
+    """
+    agora = agora or datetime.now()
+    resumos_pendentes: List[Dict[str, Any]] = []
+    res_pac = executar_sql(
+        """
+        SELECT p.id AS paciente_id, p.nome AS paciente_nome,
+               r.versao AS versao, r.criado_em AS ultima_atualizacao
+        FROM pacientes p
+        LEFT JOIN prontuario_resumos r
+          ON r.paciente_id = p.id
+         AND r.versao = (
+               SELECT MAX(r2.versao) FROM prontuario_resumos r2
+               WHERE r2.paciente_id = p.id
+             )
+        WHERE p.ativo = 1
+        ORDER BY p.nome COLLATE NOCASE ASC
+        """,
+        db_path=db_path,
+    )
+    for row in res_pac.rows:
+        item = _row_to_dict(row)
+        ultima = item.get("ultima_atualizacao")
+        if not ultima:
+            item["motivo"] = "sem_resumao"
+            item["selo"] = "atualizar quando der"
+            resumos_pendentes.append(item)
+        elif agora - _parse_dt(ultima) > timedelta(days=int(dias)):
+            item["motivo"] = "desatualizado"
+            item["selo"] = "atualizar quando der"
+            resumos_pendentes.append(item)
+
+    res_ag = executar_sql(
+        """
+        SELECT a.id AS agenda_id, a.paciente_id, a.paciente_nome,
+               a.inicio_sessao, a.status_consulta
+        FROM agendas a
+        INNER JOIN pacientes p ON p.id = a.paciente_id AND p.ativo = 1
+        LEFT JOIN registros_sessao rs ON rs.agenda_id = a.id
+        WHERE a.paciente_id IS NOT NULL
+          AND COALESCE(a.tipo_consulta, 1) <> 4
+          AND a.status_consulta IN (1, 2, 3)
+          AND rs.id IS NULL
+        ORDER BY a.inicio_sessao ASC, a.id ASC
+        """,
+        db_path=db_path,
+    )
+    sessoes_pendentes: List[Dict[str, Any]] = []
+    tipo_por_status = {
+        1: "sessao_sem_registro",
+        2: "falta_sem_anotacao",
+        3: "cancelamento_sem_anotacao",
+    }
+    for row in res_ag.rows:
+        item = _row_to_dict(row)
+        if _parse_dt(item.get("inicio_sessao")) < agora:
+            item["tipo_pendencia"] = tipo_por_status.get(int(item.get("status_consulta") or 0), "")
+            sessoes_pendentes.append(item)
+
+    return {
+        "resumos": resumos_pendentes,
+        "sessoes_sem_registro": sessoes_pendentes,
+    }
+
 
 
 # ---------------------------------------------------------------------------
@@ -1468,7 +2107,33 @@ def exportar_pacientes_csv_bytes(db_path: str = DB_DEFAULT_PATH) -> bytes:
 # ---------------------------------------------------------------------------
 # SINCRONIZAÇÃO SQLITE LOCAL <-> TURSO CLOUD (ESTILO HQCATALOG)
 # ---------------------------------------------------------------------------
-TABELAS_SINCRONIZACAO = ["pacientes", "agendas", "pagamentos", "prontuarios", "tarefas", "usuarios"]
+# Ordem de inserção respeitando chaves estrangeiras:
+# pacientes -> agendas -> registros que dependem de paciente/agenda.
+TABELAS_SINCRONIZACAO = [
+    "pacientes",
+    "agendas",
+    "pagamentos",
+    "prontuarios",
+    "prontuario_resumos",
+    "prontuario_resumo_rascunhos",
+    "registros_sessao",
+    "prontuario_estado",
+    "tarefas",
+    "usuarios",
+]
+# Ordem de limpeza: dependentes antes das tabelas referenciadas.
+ORDEM_DELETE_SINCRONIZACAO = [
+    "registros_sessao",
+    "prontuario_resumo_rascunhos",
+    "prontuario_resumos",
+    "prontuario_estado",
+    "prontuarios",
+    "pagamentos",
+    "tarefas",
+    "agendas",
+    "usuarios",
+    "pacientes",
+]
 
 
 def executar_turso_batch(
@@ -1613,7 +2278,7 @@ def _garantir_schema_turso() -> None:
         "CREATE INDEX IF NOT EXISTS idx_agendas_paciente ON agendas(paciente_id);",
         "CREATE INDEX IF NOT EXISTS idx_pagamentos_pac_ano_mes ON pagamentos(paciente_id, ano, mes);",
         "CREATE INDEX IF NOT EXISTS idx_prontuarios_paciente ON prontuarios(paciente_id);",
-    ]
+    ] + _ddl_prontuario_resumido()
     executar_turso_batch([(stmt, []) for stmt in ddl_statements], batch_size=20, ignorar_flag_local=True)
 
 
@@ -1628,6 +2293,7 @@ def sincronizar_local_para_turso(
 
     inicio_t = time.time()
     _garantir_schema_turso()
+    init_db(db_path=db_origem_path)
 
     conn_local = get_sqlite_connection(db_origem_path)
     cur_local = conn_local.cursor()
@@ -1635,7 +2301,7 @@ def sincronizar_local_para_turso(
 
     try:
         # 1. Limpa tabelas no Turso na ordem reversa das chaves estrangeiras
-        ordem_delete = ["prontuarios", "pagamentos", "agendas", "tarefas", "usuarios", "pacientes"]
+        ordem_delete = ORDEM_DELETE_SINCRONIZACAO
         executar_turso_batch(
             [(f"DELETE FROM {t}", []) for t in ordem_delete],
             batch_size=20,
@@ -1680,6 +2346,7 @@ def sincronizar_turso_para_local(
         backup_path = f"consultorio_backup_{ts_str}.db"
         shutil.copy2(db_destino_path, backup_path)
 
+    _garantir_schema_turso()
     init_db(db_path=db_destino_path)
     conn_local = get_sqlite_connection(db_destino_path)
     cur_local = conn_local.cursor()
@@ -1687,8 +2354,9 @@ def sincronizar_turso_para_local(
 
     try:
         cur_local.execute("PRAGMA foreign_keys = OFF;")
-        for idx, tabela in enumerate(TABELAS_SINCRONIZACAO, start=1):
+        for tabela in ORDEM_DELETE_SINCRONIZACAO:
             cur_local.execute(f"DELETE FROM {tabela}")
+        for idx, tabela in enumerate(TABELAS_SINCRONIZACAO, start=1):
             res_remote = executar_turso_query(f"SELECT * FROM {tabela}", ignorar_flag_local=True)
             totais[tabela] = len(res_remote.rows)
             if res_remote.rows:

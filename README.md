@@ -49,3 +49,29 @@ Nunca commite valores reais de senha, token ou link de sala.
 - `email_service.py`: Geração de convites de calendário `.ics` (iCalendar com suporte a recorrência semanal e quinzenal e link do Whereby) + envio SMTP opcional.
 - `.streamlit/config.toml`: Configuração de servidor e tema escuro (`software-dark`).
 - `iniciar.bat`: Inicializador rápido para Windows.
+
+---
+
+## 📋 Prontuário resumido (fase 1)
+
+Na página de prontuário, cada paciente tem as abas **Resumão**, **Sessões**,
+**Histórico** e **Legado**:
+
+- Resumão com 8 campos principais + “O que não coube nos campos” opcional,
+  salvamento parcial, rascunho automático e histórico de versões.
+- Registro curto de sessão com 4 campos + “Anotação livre”, marcação
+  “levar para supervisão ou terapia” e vínculo opcional com a agenda.
+- Falta/cancelamento com anotação rápida de motivo/enquadre.
+- Selo discreto “atualizar quando der” para resumão ausente ou sem
+  atualização há mais de 90 dias, além de sessões/faltas/cancelamentos
+  ainda sem registro.
+- Prontuário antigo preservado no Legado, sem conversão automática; após a
+  migração concluída manualmente, fica em somente leitura com opção de
+  destravar.
+
+Testes com dados fictícios:
+
+```bash
+USE_LOCAL_DB=true python3 -m unittest test_prontuario_resumido -v
+USE_LOCAL_DB=true python3 test_app.py
+```

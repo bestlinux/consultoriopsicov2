@@ -3,19 +3,23 @@ Serviço de E-mail e Geração de Convites de Calendário (.ics / iCalendar)
 Baseado na lógica original de SendInviteCalendar.cs do ApiConsultorio.
 """
 
-import os
-import uuid
 import smtplib
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from email.message import EmailMessage
-from typing import Tuple, Optional
+from typing import Optional, Tuple
 
+import config
 
 ORGANIZADOR_NOME = "Aparecida Gago Machado"
 ORGANIZADOR_CRP = "CRP 06/149382"
 ORGANIZADOR_EMAIL = "aparecidagago@gmail.com"
 ASSUNTO_PADRAO = "Sessao de Psicoterapia"
-WHEREBY_PADRAO = os.getenv("WHEREBY_URL", "https://whereby.com/aparecida-machado")
+
+
+def obter_whereby_url() -> Optional[str]:
+    """Retorna o link configurado da sala online (Whereby), ou None se não configurado."""
+    return config.get_whereby_room_url()
 
 
 def _formatar_dt_ics(dt: datetime) -> str:
@@ -37,10 +41,10 @@ def gerar_conteudo_ics(
     Outlook e Apple Calendar, incluindo regra RRULE para recorrência Semanal (5) ou Quinzenal (6).
     """
     uid = str(uuid.uuid4())
-    dtstamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    dtstamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     dtstart = _formatar_dt_ics(inicio_sessao)
     dtend = _formatar_dt_ics(fim_sessao)
-    location = local_sessao or WHEREBY_PADRAO
+    location = local_sessao or obter_whereby_url() or "Atendimento Online"
 
     descricao = (
         f"Sessao de Psicoterapia com {ORGANIZADOR_NOME} ({ORGANIZADOR_CRP}).\\n"
@@ -51,10 +55,8 @@ def gerar_conteudo_ics(
     rrule_line = ""
     qtd = max(1, int(numero_recorrencias or 1))
     if tipo_recorrencia == 5 and qtd > 1:
-        # Semanal
         rrule_line = f"RRULE:FREQ=WEEKLY;INTERVAL=1;COUNT={qtd}\r\n"
     elif tipo_recorrencia == 6 and qtd > 1:
-        # Quinzenal (a cada 2 semanas)
         rrule_line = f"RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT={qtd}\r\n"
 
     attendee_line = ""
@@ -107,7 +109,12 @@ def enviar_email_agendamento(
     Gera o arquivo .ics do agendamento e tenta enviar por SMTP caso SMTP_PASSWORD esteja configurado.
     Retorna: (enviado_smtp: bool, mensagem: str, conteudo_ics: str)
     """
-    local_sessao = WHEREBY_PADRAO if tipo_consulta == 1 else "Consultório Presencial"
+    whereby_url = obter_whereby_url()
+    if tipo_consulta == 1:
+        local_sessao = whereby_url or "Atendimento Online"
+    else:
+        local_sessao = "Consultório Presencial"
+
     ics_content = gerar_conteudo_ics(
         paciente_nome=paciente_nome,
         paciente_email=paciente_email or "",
@@ -121,10 +128,11 @@ def enviar_email_agendamento(
     if not paciente_email or "@" not in paciente_email:
         return False, "Paciente não possui e-mail válido cadastrado. O convite .ics foi gerado para download.", ics_content
 
-    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = os.getenv("SMTP_USER", ORGANIZADOR_EMAIL)
-    smtp_password = os.getenv("SMTP_PASSWORD", "")
+    smtp_cfg = config.get_smtp_config()
+    smtp_host = smtp_cfg["host"]
+    smtp_port = smtp_cfg["port"]
+    smtp_user = smtp_cfg["user"]
+    smtp_password = smtp_cfg["password"]
 
     if not smtp_password:
         return (

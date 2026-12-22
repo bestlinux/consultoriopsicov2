@@ -7,11 +7,22 @@ e popula o banco de dados preservando IDs e relacionamentos originais.
 import csv
 import os
 import sqlite3
-from typing import Any, Dict, List, Optional
+import sys
+from typing import Dict, List, Optional
 
+import config
 import database
 
-PASTA_CSV_PADRAO = r"C:\Users\bestl\OneDrive\Área de Trabalho\Banco de Dados Psico"
+
+def _resolver_pasta_csv(pasta_csv: Optional[str] = None) -> str:
+    caminho = (pasta_csv or config.get_config("LEGADO_CSV_DIR") or "").strip()
+    if not caminho:
+        raise ValueError(
+            "Informe o diretório dos CSVs legados via argumento ou variável de ambiente LEGADO_CSV_DIR."
+        )
+    if not os.path.isdir(caminho):
+        raise FileNotFoundError(f"Diretório de CSVs legados não encontrado: {caminho}")
+    return caminho
 
 
 def _limpar_str(val: Optional[str]) -> str:
@@ -44,7 +55,7 @@ def _limpar_float(val: Optional[str], default: float = 0.0) -> float:
 
 
 def _limpar_data(val: Optional[str]) -> Optional[str]:
-    """Converte '1989-02-06 00:00:00.0000000' -> '1989-02-06'."""
+    """Converte 'YYYY-MM-DD HH:MM:SS...' -> 'YYYY-MM-DD'."""
     s = _limpar_str(val)
     if not s:
         return None
@@ -52,7 +63,7 @@ def _limpar_data(val: Optional[str]) -> Optional[str]:
 
 
 def _limpar_datahora(val: Optional[str]) -> str:
-    """Converte '1989-02-06 09:00:00.0000000' -> '1989-02-06 09:00:00'."""
+    """Converte timestamp ISO/SQL Server para 'YYYY-MM-DD HH:MM:SS'."""
     s = _limpar_str(val)
     if not s:
         return ""
@@ -62,14 +73,12 @@ def _limpar_datahora(val: Optional[str]) -> str:
 def _ler_csv_primeira_ocorrencia_colunas(caminho_csv: str) -> List[Dict[str, str]]:
     """
     Lê um arquivo CSV separado por ';' (UTF-8-SIG).
-    Como o export do SQL Server duplicou colunas (ex: JOIN ou SELECT *),
-    mapeia sempre a primeira ocorrência de cada coluna pelo nome.
+    Mapeia sempre a primeira ocorrência de cada coluna pelo nome.
     """
     registros: List[Dict[str, str]] = []
     with open(caminho_csv, "r", encoding="utf-8-sig", newline="") as f:
         reader = csv.reader(f, delimiter=";")
         cabecalho = next(reader)
-        # Guarda apenas o primeiro índice de cada nome de coluna
         mapa_indices: Dict[str, int] = {}
         for idx, nome_col in enumerate(cabecalho):
             chave = nome_col.strip()
@@ -87,16 +96,17 @@ def _ler_csv_primeira_ocorrencia_colunas(caminho_csv: str) -> List[Dict[str, str
 
 
 def importar_csvs_legado(
-    pasta_csv: str = PASTA_CSV_PADRAO,
+    pasta_csv: Optional[str] = None,
     db_path: str = database.DB_DEFAULT_PATH,
 ) -> Dict[str, int]:
     """Importa Pacientes.csv, Agenda.csv, Pagamentos.csv e Prontuarios.csv para o SQLite."""
+    diretorio = _resolver_pasta_csv(pasta_csv)
     database.init_db(db_path=db_path)
 
-    arq_pacientes = os.path.join(pasta_csv, "Pacientes.csv")
-    arq_agenda = os.path.join(pasta_csv, "Agenda.csv")
-    arq_pagamentos = os.path.join(pasta_csv, "Pagamentos.csv")
-    arq_prontuarios = os.path.join(pasta_csv, "Prontuarios.csv")
+    arq_pacientes = os.path.join(diretorio, "Pacientes.csv")
+    arq_agenda = os.path.join(diretorio, "Agenda.csv")
+    arq_pagamentos = os.path.join(diretorio, "Pagamentos.csv")
+    arq_prontuarios = os.path.join(diretorio, "Prontuarios.csv")
 
     rows_pacientes = _ler_csv_primeira_ocorrencia_colunas(arq_pacientes)
     rows_agenda = _ler_csv_primeira_ocorrencia_colunas(arq_agenda)
@@ -116,7 +126,7 @@ def importar_csvs_legado(
         cur.execute("DELETE FROM agendas;")
         cur.execute("DELETE FROM pacientes;")
 
-        # 1. Importar Pacientes (35 registros)
+        # 1. Importar Pacientes
         ids_pacientes_validos = set()
         for r in rows_pacientes:
             pid = _limpar_int(r.get("Id"))
@@ -157,7 +167,7 @@ def importar_csvs_legado(
                 ),
             )
 
-        # 2. Importar Agendas (2.990 registros)
+        # 2. Importar Agendas
         tot_agendas = 0
         for r in rows_agenda:
             aid = _limpar_int(r.get("Id"))
@@ -192,7 +202,7 @@ def importar_csvs_legado(
             )
             tot_agendas += 1
 
-        # 3. Importar Pagamentos (1.000 registros)
+        # 3. Importar Pagamentos
         tot_pagamentos = 0
         for r in rows_pagamentos:
             pg_id = _limpar_int(r.get("Id"))
@@ -220,7 +230,7 @@ def importar_csvs_legado(
             )
             tot_pagamentos += 1
 
-        # 4. Importar Prontuários (105 registros)
+        # 4. Importar Prontuários
         tot_prontuarios = 0
         for r in rows_prontuarios:
             pr_id = _limpar_int(r.get("Id"))
@@ -269,7 +279,8 @@ def importar_csvs_legado(
 
 
 if __name__ == "__main__":
-    resultado = importar_csvs_legado()
+    pasta_arg = sys.argv[1] if len(sys.argv) > 1 else None
+    resultado = importar_csvs_legado(pasta_csv=pasta_arg)
     print("✅ Importação concluída com sucesso!")
     for k, v in resultado.items():
         print(f"  - {k.capitalize()}: {v:,} registros importados")

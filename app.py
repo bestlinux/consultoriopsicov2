@@ -19,6 +19,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import config
+importlib.reload(config)
 import database
 importlib.reload(database)
 import auth
@@ -57,6 +59,16 @@ st.markdown(
     .badge-salmao { background-color: #ff6347; }
     .badge-azul { background-color: #1e3a8a; }
     .badge-rosa { background-color: #db2777; }
+    .badge-discreto {
+        display: inline-block;
+        padding: 2px 10px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 500;
+        color: #cbd5e1;
+        background-color: rgba(148, 163, 184, 0.16);
+        border: 1px solid rgba(148, 163, 184, 0.35);
+    }
 
     /* Cards de compromissos no calendário */
     .ag-card {
@@ -100,11 +112,15 @@ st.markdown(
 # ---------------------------------------------------------------------------
 auth.verificar_autenticacao()
 
-# Inicializa o banco de dados na primeira execução da sessão (e aplica migrações)
-if "db_migrado_v2" not in st.session_state:
-    database.init_db()
+# Inicializa o banco de dados na primeira execução da sessão (falha fechado se não configurado)
+if "db_migrado_v3" not in st.session_state:
+    try:
+        database.init_db()
+    except database.DatabaseConfigError as ex_db:
+        st.error(f"🔒 {ex_db}")
+        st.stop()
     st.session_state["db_inicializado"] = True
-    st.session_state["db_migrado_v2"] = True
+    st.session_state["db_migrado_v3"] = True
 
 # Sincroniza página atual com query_params (padrão: Agenda)
 if "pagina_atual" not in st.session_state:
@@ -529,6 +545,32 @@ def modal_editar_agendamento(agendamento_id: int):
             st.caption(
                 "💡 *Ao salvar como **Atendido** ou **Faltou**, um lançamento financeiro em aberto será gerado automaticamente em **Pagamentos**.*"
             )
+
+        reg_vinculado = database.obter_registro_sessao_por_agendamento(agendamento_id)
+        eh_falta_ou_canc = novo_status_consulta in (2, 3)
+        if reg_vinculado:
+            lbl_atalho_pront = (
+                "📝 Abrir anotação de falta/cancelamento"
+                if reg_vinculado.get("tipo_registro") == database.TIPO_REGISTRO_FALTA
+                else "📋 Abrir registro desta sessão no Prontuário"
+            )
+        else:
+            lbl_atalho_pront = (
+                "📝 Anotar falta / cancelamento no Prontuário"
+                if eh_falta_ou_canc
+                else "📋 Registrar sessão curta no Prontuário"
+            )
+
+        if st.button(lbl_atalho_pront, use_container_width=True, key=f"btn_goto_pront_ag_{agendamento_id}"):
+            st.session_state["prontuario_paciente_id"] = int(ag["paciente_id"])
+            st.session_state["prontuario_secao_ativa"] = "Sessões"
+            st.session_state["prontuario_agendamento_alvo_id"] = int(agendamento_id)
+            st.session_state["prontuario_tipo_alvo"] = (
+                database.TIPO_REGISTRO_FALTA if eh_falta_ou_canc else database.TIPO_REGISTRO_SESSAO
+            )
+            st.session_state["prontuario_registro_editar_id"] = int(reg_vinculado["id"]) if reg_vinculado else None
+            st.session_state.pop("prontuario_sessao_ctx_carregado", None)
+            navegar_para("prontuarios")
 
         st.markdown("---")
         b1, b2, b3 = st.columns(3)
@@ -1015,16 +1057,30 @@ def modal_formulario_pagamento(pagamento: Optional[Dict[str, Any]] = None):
 
 
 # ---------------------------------------------------------------------------
-# MODAL (@st.dialog) DE PRONTUÁRIO (Prontuarios.razor)
+# MODAL (@st.dialog) DE PRONTUÁRIO LEGADO (Prontuarios.razor)
 # ---------------------------------------------------------------------------
-@st.dialog("📋 Edição de Prontuário Clínico", width="large")
-def modal_editar_prontuario(prontuario: Dict[str, Any]):
-    st.markdown(f"### 👤 Prontuário: **{prontuario.get('paciente_nome')}** — Aba: **{prontuario.get('pagina')}**")
+@st.dialog("📋 Prontuário Legado", width="large")
+def modal_editar_prontuario(prontuario: Dict[str, Any], somente_leitura: bool = False):
+    pac_id_pront = int(prontuario.get("paciente_id") or 0)
+    bloqueado = somente_leitura or (pac_id_pront > 0 and database.legado_esta_bloqueado(pac_id_pront))
+
+    st.markdown(f"### 👤 Legado: **{prontuario.get('paciente_nome')}** — Aba: **{prontuario.get('pagina')}**")
     st.caption(f"Última atualização: {prontuario.get('atualizado_em') or 'Recente'}")
 
     conteudo_atual = prontuario.get("conteudo") or ""
+    if bloqueado:
+        st.info("🔒 Este prontuário legado está em **somente leitura** (paciente migrado). Destrave na aba Legado se precisar editar.")
+        with st.container(border=True):
+            if conteudo_atual.strip():
+                st.markdown(conteudo_atual, unsafe_allow_html=True)
+            else:
+                st.caption("*Nenhum conteúdo registrado nesta seção.*")
+        if st.button("Fechar", use_container_width=True, key=f"btn_close_pront_ro_{prontuario['id']}"):
+            st.rerun()
+        return
+
     # Se o conteúdo veio de legado HTML (RadzenHtmlEditor), preserva ou permite edição limpa
-    aba_edicao, aba_preview = st.tabs(["✍️ Editor de Prontuário", "👁️ Visualização Formatada"])
+    aba_edicao, aba_preview = st.tabs(["✍️ Editor de Prontuário (Legado)", "👁️ Visualização Formatada"])
 
     with aba_edicao:
         novo_conteudo = st.text_area(
@@ -1043,14 +1099,17 @@ def modal_editar_prontuario(prontuario: Dict[str, Any]):
 
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("💾 Salvar Prontuário", type="primary", use_container_width=True, key=f"btn_save_pront_{prontuario['id']}"):
-            database.atualizar_prontuario(
-                int(prontuario["id"]),
-                prontuario.get("pagina") or "Sessões",
-                novo_conteudo,
-            )
-            st.toast(f"✅ Prontuário ({prontuario.get('pagina')}) salvo com sucesso!", icon="📋")
-            st.rerun()
+        if st.button("💾 Salvar Prontuário Legado", type="primary", use_container_width=True, key=f"btn_save_pront_{prontuario['id']}"):
+            try:
+                database.atualizar_prontuario(
+                    int(prontuario["id"]),
+                    prontuario.get("pagina") or "Sessões",
+                    novo_conteudo,
+                )
+                st.toast(f"✅ Prontuário legado ({prontuario.get('pagina')}) salvo com sucesso!", icon="📋")
+                st.rerun()
+            except database.ProntuarioLegadoBloqueadoError as ex_lock:
+                st.error(f"🔒 {ex_lock}")
     with c2:
         if st.button("Cancelar", use_container_width=True, key=f"btn_cancel_pront_{prontuario['id']}"):
             st.rerun()
@@ -1327,7 +1386,17 @@ elif pag_atual == "agendas":
             modal_incluir_agendamento(data_padrao=st.session_state["agenda_data_ref"])
     with col_btn_whereby:
         st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
-        st.link_button("🎥 Abrir Sala Whereby", url=email_service.WHEREBY_PADRAO, use_container_width=True)
+        whereby_url_atual = email_service.obter_whereby_url()
+        if whereby_url_atual:
+            st.link_button("🎥 Abrir Sala Whereby", url=whereby_url_atual, use_container_width=True)
+        else:
+            st.button(
+                "🎥 Sala Whereby (não configurada)",
+                disabled=True,
+                use_container_width=True,
+                help="Configure WHEREBY_ROOM_URL no .env ou st.secrets para habilitar o link da sala.",
+                key="btn_whereby_disabled",
+            )
 
     # Legenda de cores igual ao OnAppointmentRender do Agenda.razor
     st.markdown(
@@ -2031,11 +2100,11 @@ elif pag_atual == "pagamentos":
 
 
 # ===========================================================================
-# PÁGINA 5: PRONTUÁRIO (Prontuarios.razor)
+# PÁGINA 5: PRONTUÁRIO RESUMIDO — FASE 1 (RESUMÃO, SESSÕES, HISTÓRICO, LEGADO)
 # ===========================================================================
 elif pag_atual == "prontuarios":
     st.title("📋 Prontuário Clínico")
-    st.caption("Selecione o paciente para visualizar e editar as seções de Queixa, Entrevista e Sessões.")
+    st.caption(database.RESUMAO_REGRA_DE_OURO)
 
     pacientes_pront = database.listar_pacientes(apenas_ativos=False)
     if not pacientes_pront:
@@ -2043,51 +2112,967 @@ elif pag_atual == "prontuarios":
     else:
         mapa_p_pront = {p["id"]: p for p in pacientes_pront}
         ids_p_pront = list(mapa_p_pront.keys())
-        id_ini_pront = st.session_state.get("prontuario_paciente_id", ids_p_pront[0])
-        if id_ini_pront not in ids_p_pront:
-            id_ini_pront = ids_p_pront[0]
+
+        if "prontuario_secao_ativa" not in st.session_state or st.session_state["prontuario_secao_ativa"] not in (
+            "Resumão",
+            "Sessões",
+            "Histórico",
+            "Legado",
+        ):
+            st.session_state["prontuario_secao_ativa"] = "Resumão"
+
+        if "prontuario_paciente_id" not in st.session_state or st.session_state["prontuario_paciente_id"] not in mapa_p_pront:
+            st.session_state["prontuario_paciente_id"] = ids_p_pront[0]
+
+        # Sincroniza selectbox quando o paciente muda externamente (Agenda ou Fila de Pendências)
+        if st.session_state.get("_pront_sync_pac") != st.session_state["prontuario_paciente_id"]:
+            st.session_state["sel_paciente_prontuario"] = st.session_state["prontuario_paciente_id"]
+            st.session_state["_pront_sync_pac"] = st.session_state["prontuario_paciente_id"]
+        if st.session_state.get("sel_paciente_prontuario") not in mapa_p_pront:
+            st.session_state["sel_paciente_prontuario"] = ids_p_pront[0]
+
+        # Callbacks de navegação para a Fila de Pendências
+        def _ir_para_resumao_paciente(pid_alvo: int) -> None:
+            st.session_state["prontuario_paciente_id"] = int(pid_alvo)
+            st.session_state["sel_paciente_prontuario"] = int(pid_alvo)
+            st.session_state["_pront_sync_pac"] = int(pid_alvo)
+            st.session_state["prontuario_secao_ativa"] = "Resumão"
+
+        def _ir_para_registro_agendamento(pid_alvo: int, ag_id_alvo: int, tipo_alvo: str) -> None:
+            reg_exist = database.obter_registro_sessao_por_agendamento(int(ag_id_alvo))
+            st.session_state["prontuario_paciente_id"] = int(pid_alvo)
+            st.session_state["sel_paciente_prontuario"] = int(pid_alvo)
+            st.session_state["_pront_sync_pac"] = int(pid_alvo)
+            st.session_state["prontuario_secao_ativa"] = "Sessões"
+            st.session_state["prontuario_agendamento_alvo_id"] = int(ag_id_alvo)
+            st.session_state["prontuario_tipo_alvo"] = tipo_alvo
+            st.session_state["prontuario_registro_editar_id"] = int(reg_exist["id"]) if reg_exist else None
+            st.session_state.pop("_pront_sessao_ctx_loaded", None)
+
+        # -------------------------------------------------------------------
+        # FILA DISCRETA DE PENDÊNCIAS (SEM CONTEÚDO CLÍNICO, PRAZO 90 DIAS)
+        # -------------------------------------------------------------------
+        opcoes_janela_pend = {"Últimos 30 dias": 30, "Últimos 90 dias": 90, "Todos": None}
+        if "pront_pend_janela" not in st.session_state:
+            st.session_state["pront_pend_janela"] = "Últimos 90 dias"
+        dias_janela_pend = opcoes_janela_pend.get(st.session_state["pront_pend_janela"], 90)
+        pendencias = database.listar_pendencias_prontuario(limite_dias_agenda=dias_janela_pend)
+        qtd_pend_res = len(pendencias["resumoes_pendentes"])
+        qtd_pend_ses = len(pendencias["sessoes_sem_registro"])
+        qtd_pend_fal = len(pendencias["faltas_sem_anotacao"])
+        total_pend = pendencias["total_pendencias"]
+
+        rotulo_fila = (
+            f"📌 Fila de pendências — {total_pend} item(ns) para atualizar quando der"
+            if total_pend > 0
+            else "📌 Fila de pendências — tudo em dia"
+        )
+        with st.expander(rotulo_fila, expanded=False):
+            st.caption(
+                "Acompanhamento discreto (sem exibir conteúdo clínico). "
+                "Resumões sem atualização entram aqui depois de 90 dias."
+            )
+            cp_j1, cp_j2 = st.columns([1.6, 3.4])
+            with cp_j1:
+                st.selectbox(
+                    "Janela da agenda para sessões/faltas:",
+                    options=list(opcoes_janela_pend.keys()),
+                    key="pront_pend_janela",
+                )
+            with cp_j2:
+                st.caption(
+                    f"Resumões ({qtd_pend_res}) • Sessões atendidas sem registro ({qtd_pend_ses}) • "
+                    f"Faltas/cancelamentos sem anotação ({qtd_pend_fal})"
+                )
+
+            if total_pend == 0:
+                st.caption("Nenhuma pendência no período selecionado.")
+            else:
+                if pendencias["resumoes_pendentes"]:
+                    st.markdown("**Resumões — atualizar quando der**")
+                    for item_r in pendencias["resumoes_pendentes"]:
+                        c1, c2, c3 = st.columns([2.5, 2.2, 1.3])
+                        with c1:
+                            st.write(item_r["paciente_nome"])
+                        with c2:
+                            if item_r["motivo"] == "sem_resumao":
+                                st.caption("Sem resumão salvo • atualizar quando der")
+                            else:
+                                st.caption(
+                                    f"Última atualização há {item_r['dias_sem_atualizar']} dias • atualizar quando der"
+                                )
+                        with c3:
+                            st.button(
+                                "Abrir resumão",
+                                key=f"pend_res_open_{item_r['paciente_id']}",
+                                use_container_width=True,
+                                on_click=_ir_para_resumao_paciente,
+                                args=(int(item_r["paciente_id"]),),
+                            )
+
+                if pendencias["sessoes_sem_registro"]:
+                    st.markdown("**Sessões atendidas sem registro curto**")
+                    for item_s in pendencias["sessoes_sem_registro"]:
+                        c1, c2, c3 = st.columns([2.5, 2.2, 1.3])
+                        with c1:
+                            st.write(item_s["paciente_nome"])
+                        with c2:
+                            st.caption(f"Atendido em {formatar_datahora_br(item_s['inicio_sessao'])}")
+                        with c3:
+                            st.button(
+                                "Registrar sessão",
+                                key=f"pend_ses_open_{item_s['agendamento_id']}",
+                                use_container_width=True,
+                                on_click=_ir_para_registro_agendamento,
+                                args=(
+                                    int(item_s["paciente_id"]),
+                                    int(item_s["agendamento_id"]),
+                                    database.TIPO_REGISTRO_SESSAO,
+                                ),
+                            )
+
+                if pendencias["faltas_sem_anotacao"]:
+                    st.markdown("**Faltas e cancelamentos sem anotação rápida**")
+                    for item_f in pendencias["faltas_sem_anotacao"]:
+                        c1, c2, c3 = st.columns([2.5, 2.2, 1.3])
+                        with c1:
+                            st.write(item_f["paciente_nome"])
+                        with c2:
+                            st_lbl = database.STATUS_CONSULTA_MAP.get(int(item_f.get("status_consulta") or 2), "Falta")
+                            st.caption(f"{st_lbl} em {formatar_datahora_br(item_f['inicio_sessao'])}")
+                        with c3:
+                            st.button(
+                                "Anotar motivo",
+                                key=f"pend_fal_open_{item_f['agendamento_id']}",
+                                use_container_width=True,
+                                on_click=_ir_para_registro_agendamento,
+                                args=(
+                                    int(item_f["paciente_id"]),
+                                    int(item_f["agendamento_id"]),
+                                    database.TIPO_REGISTRO_FALTA,
+                                ),
+                            )
+
+        # -------------------------------------------------------------------
+        # SELETOR DE PACIENTE + RESUMO DE ESTADO + NAVEGAÇÃO DAS 4 SEÇÕES
+        # -------------------------------------------------------------------
+        resumoes_pend_ids = {item["paciente_id"] for item in pendencias["resumoes_pendentes"]}
 
         with st.container(border=True):
-            c_sel_p, c_nova_aba = st.columns([3, 1.2])
+            c_sel_p, c_meta_p = st.columns([2.6, 2.4])
             with c_sel_p:
                 pac_pront_id = st.selectbox(
                     "👤 Paciente:",
                     options=ids_p_pront,
-                    index=ids_p_pront.index(id_ini_pront),
-                    format_func=lambda pid: f"{mapa_p_pront[pid]['nome']} ({'Ativo' if mapa_p_pront[pid].get('ativo') == 1 else 'Inativo'})",
+                    format_func=lambda pid: (
+                        f"{mapa_p_pront[pid]['nome']} "
+                        f"({'Ativo' if mapa_p_pront[pid].get('ativo') == 1 else 'Inativo'})"
+                        + (" • atualizar quando der" if pid in resumoes_pend_ids else "")
+                    ),
                     key="sel_paciente_prontuario",
                 )
-                st.session_state["prontuario_paciente_id"] = pac_pront_id
-            with c_nova_aba:
-                with st.popover("➕ Nova Página/Seção", use_container_width=True):
-                    nome_nova_pag = st.text_input("Nome da seção:", placeholder="Ex: Evolução / Laudo")
-                    if st.button("Criar Seção", type="primary", use_container_width=True):
-                        if nome_nova_pag.strip():
-                            database.criar_pagina_prontuario(int(pac_pront_id), nome_nova_pag.strip())
-                            st.toast(f"✅ Seção '{nome_nova_pag}' adicionada ao prontuário!", icon="📋")
+                if pac_pront_id != st.session_state.get("prontuario_paciente_id"):
+                    st.session_state["prontuario_paciente_id"] = pac_pront_id
+                    st.session_state["_pront_sync_pac"] = pac_pront_id
+                    st.session_state.pop("prontuario_agendamento_alvo_id", None)
+                    st.session_state.pop("prontuario_registro_editar_id", None)
+                    st.session_state.pop("_pront_sessao_ctx_loaded", None)
+
+            pac_atual_obj = mapa_p_pront[pac_pront_id]
+            status_resumao = database.obter_status_resumao_paciente(int(pac_pront_id))
+            estado_pront = database.obter_estado_prontuario(int(pac_pront_id))
+            eh_ativo_pac = int(pac_atual_obj.get("ativo") or 1) == 1
+
+            with c_meta_p:
+                st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+                if status_resumao["tem_resumao"]:
+                    st.caption(
+                        f"Resumão **v{status_resumao['versao_atual']}** • "
+                        f"**{status_resumao['campos_preenchidos']}/8** campos estruturados • "
+                        f"Salvo em {formatar_datahora_br(status_resumao['ultima_atualizacao'])}"
+                    )
+                else:
+                    st.caption("Resumão ainda não iniciado • salvar parcial sempre permitido")
+
+                badges_html = []
+                if eh_ativo_pac and status_resumao["pendente_atualizacao"]:
+                    badges_html.append('<span class="badge-discreto">atualizar quando der</span>')
+                if int(estado_pront.get("migrado") or 0) == 1:
+                    if int(estado_pront.get("legado_somente_leitura") or 0) == 1:
+                        badges_html.append('<span class="badge-discreto">🔒 Migrado • Legado somente leitura</span>')
+                    else:
+                        badges_html.append('<span class="badge-discreto">🔓 Migrado • Legado destravado</span>')
+                else:
+                    badges_html.append('<span class="badge-discreto">Legado preservado (aberto)</span>')
+
+                if badges_html:
+                    st.markdown(" ".join(badges_html), unsafe_allow_html=True)
+
+            secao_pront = (
+                st.segmented_control(
+                    "Seção do Prontuário:",
+                    options=["Resumão", "Sessões", "Histórico", "Legado"],
+                    label_visibility="collapsed",
+                    key="prontuario_secao_ativa",
+                )
+                or "Resumão"
+            )
+
+        # ===================================================================
+        # SEÇÃO 1: RESUMÃO (8 CAMPOS + CAMPO LIVRE + RASCUNHO + USAR COMO BASE)
+        # ===================================================================
+        if secao_pront == "Resumão":
+            pid_int = int(pac_pront_id)
+            resumao_atual = database.obter_resumao_atual(pid_int)
+            rascunho_atual = database.obter_rascunho_resumao(pid_int)
+            tem_rascunho_pendente = database.rascunho_difere_do_resumao(rascunho_atual, resumao_atual)
+
+            nonce_res = int(st.session_state.get("_pront_resumao_nonce", 0))
+            chave_carga_res = (pid_int, nonce_res)
+            if st.session_state.get("_pront_resumao_loaded_key") != chave_carga_res:
+                fonte_dados = rascunho_atual if tem_rascunho_pendente else (resumao_atual or {})
+                for ch in database.RESUMAO_TODAS_CHAVES:
+                    st.session_state[f"resumao_{pid_int}_{ch}"] = str(fonte_dados.get(ch) or "")
+                st.session_state["_pront_resumao_loaded_key"] = chave_carga_res
+                st.session_state.pop(f"_confirm_onde_paramos_{pid_int}", None)
+
+            def _cb_autosave_resumao(pid_cb: int) -> None:
+                dados_draft = {
+                    ch: st.session_state.get(f"resumao_{pid_cb}_{ch}", "")
+                    for ch in database.RESUMAO_TODAS_CHAVES
+                }
+                database.salvar_rascunho_resumao(pid_cb, dados_draft)
+
+            def _cb_descartar_rascunho_resumao(pid_cb: int) -> None:
+                database.descartar_rascunho_resumao(pid_cb)
+                base_salva = database.obter_resumao_atual(pid_cb) or {}
+                for ch in database.RESUMAO_TODAS_CHAVES:
+                    st.session_state[f"resumao_{pid_cb}_{ch}"] = str(base_salva.get(ch) or "")
+                st.session_state["_pront_resumao_nonce"] = int(st.session_state.get("_pront_resumao_nonce", 0)) + 1
+                st.session_state.pop(f"_confirm_onde_paramos_{pid_cb}", None)
+
+            def _cb_aplicar_fio_onde_paramos(pid_cb: int, texto_fio: str, modo: str) -> None:
+                chave_op = f"resumao_{pid_cb}_onde_paramos"
+                atual_op = str(st.session_state.get(chave_op) or "").strip()
+                if modo == "acrescentar" and atual_op:
+                    st.session_state[chave_op] = f"{atual_op}\n\n{texto_fio}"
+                else:
+                    st.session_state[chave_op] = texto_fio
+                st.session_state.pop(f"_confirm_onde_paramos_{pid_cb}", None)
+                _cb_autosave_resumao(pid_cb)
+
+            if tem_rascunho_pendente and rascunho_atual:
+                with st.container(border=True):
+                    cr1, cr2 = st.columns([3.5, 1.3])
+                    with cr1:
+                        st.info(
+                            f"📝 Rascunho automático recuperado ({formatar_datahora_br(rascunho_atual.get('atualizado_em'))}). "
+                            "Ele só vira nova versão quando você clicar em **Salvar Resumão**."
+                        )
+                    with cr2:
+                        st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+                        st.button(
+                            "🗑️ Descartar rascunho",
+                            key=f"btn_desc_draft_top_{pid_int}",
+                            use_container_width=True,
+                            on_click=_cb_descartar_rascunho_resumao,
+                            args=(pid_int,),
+                        )
+
+            with st.container(border=True):
+                st.subheader(f"📄 Resumão — {pac_atual_obj['nome']}")
+                st.caption(
+                    "Oito perguntas-chave (1 a 3 frases por resposta) + campo livre opcional. "
+                    "Nenhum campo é obrigatório; o rascunho é salvo automaticamente ao sair/confirmar cada campo."
+                )
+
+                # Campos 1 a 6 em pares de colunas
+                campos_est = database.RESUMAO_CAMPOS_ESTRUTURADOS
+                for idx_par in range(0, 6, 2):
+                    col_a, col_b = st.columns(2)
+                    for col_atual, campo_cfg in ((col_a, campos_est[idx_par]), (col_b, campos_est[idx_par + 1])):
+                        with col_atual:
+                            st.markdown(f"**{campo_cfg['titulo']}**")
+                            st.caption(campo_cfg["orientacao"])
+                            st.text_area(
+                                campo_cfg["titulo"],
+                                height=110,
+                                label_visibility="collapsed",
+                                key=f"resumao_{pid_int}_{campo_cfg['chave']}",
+                                on_change=_cb_autosave_resumao,
+                                args=(pid_int,),
+                            )
+
+                # Campo 7: Onde paramos + botão "Usar como base" (fio da última sessão, sem preencher sozinho)
+                campo_7 = campos_est[6]
+                ultimo_fio = database.obter_ultimo_fio_sessao(pid_int)
+                c7_tit, c7_btn = st.columns([3.4, 1.6])
+                with c7_tit:
+                    st.markdown(f"**{campo_7['titulo']}**")
+                    st.caption(campo_7["orientacao"])
+                with c7_btn:
+                    if ultimo_fio:
+                        texto_fio_ult = str(ultimo_fio.get("fio_proxima_sessao") or "").strip()
+                        dt_fio_ult = formatar_data_br(ultimo_fio.get("data_sessao"))
+                        if st.button(
+                            "🧵 Usar como base",
+                            key=f"btn_usar_base_fio_{pid_int}",
+                            help=f"Trazer o fio da última sessão ({dt_fio_ult}) para editar, sem salvar automaticamente.",
+                            use_container_width=True,
+                        ):
+                            atual_op_val = str(st.session_state.get(f"resumao_{pid_int}_onde_paramos") or "").strip()
+                            if atual_op_val:
+                                st.session_state[f"_confirm_onde_paramos_{pid_int}"] = texto_fio_ult
+                            else:
+                                _cb_aplicar_fio_onde_paramos(pid_int, texto_fio_ult, "substituir")
+                                st.toast("🧵 Fio da última sessão carregado em 'Onde paramos' (rascunho).", icon="🧵")
+                                st.rerun()
+                    else:
+                        st.button(
+                            "🧵 Usar como base",
+                            key=f"btn_usar_base_fio_dis_{pid_int}",
+                            disabled=True,
+                            help="Disponível quando houver pelo menos uma sessão com 'Fio para a próxima sessão' preenchido.",
+                            use_container_width=True,
+                        )
+
+                fio_pendente_conf = st.session_state.get(f"_confirm_onde_paramos_{pid_int}")
+                if fio_pendente_conf:
+                    with st.container(border=True):
+                        st.warning("O campo **Onde paramos** já possui texto. Como deseja usar o fio da última sessão?")
+                        st.text(fio_pendente_conf)
+                        cf1, cf2, cf3 = st.columns(3)
+                        with cf1:
+                            st.button(
+                                "Substituir",
+                                type="primary",
+                                use_container_width=True,
+                                key=f"btn_op_sub_{pid_int}",
+                                on_click=_cb_aplicar_fio_onde_paramos,
+                                args=(pid_int, fio_pendente_conf, "substituir"),
+                            )
+                        with cf2:
+                            st.button(
+                                "Acrescentar",
+                                use_container_width=True,
+                                key=f"btn_op_add_{pid_int}",
+                                on_click=_cb_aplicar_fio_onde_paramos,
+                                args=(pid_int, fio_pendente_conf, "acrescentar"),
+                            )
+                        with cf3:
+                            if st.button("Cancelar", use_container_width=True, key=f"btn_op_canc_{pid_int}"):
+                                st.session_state.pop(f"_confirm_onde_paramos_{pid_int}", None)
+                                st.rerun()
+
+                st.text_area(
+                    campo_7["titulo"],
+                    height=110,
+                    label_visibility="collapsed",
+                    key=f"resumao_{pid_int}_{campo_7['chave']}",
+                    on_change=_cb_autosave_resumao,
+                    args=(pid_int,),
+                )
+
+                # Campo 8: O que pensar depois
+                campo_8 = campos_est[7]
+                st.markdown(f"**{campo_8['titulo']}**")
+                st.caption(campo_8["orientacao"])
+                st.text_area(
+                    campo_8["titulo"],
+                    height=110,
+                    label_visibility="collapsed",
+                    key=f"resumao_{pid_int}_{campo_8['chave']}",
+                    on_change=_cb_autosave_resumao,
+                    args=(pid_int,),
+                )
+
+                # Campo livre opcional e sem orientação: "O que não coube nos campos"
+                st.markdown(f"**{database.RESUMAO_CAMPO_LIVRE['titulo']}**")
+                st.text_area(
+                    database.RESUMAO_CAMPO_LIVRE["titulo"],
+                    height=110,
+                    label_visibility="collapsed",
+                    key=f"resumao_{pid_int}_{database.RESUMAO_CAMPO_LIVRE['chave']}",
+                    on_change=_cb_autosave_resumao,
+                    args=(pid_int,),
+                )
+
+                dados_form_atual = {
+                    ch: st.session_state.get(f"resumao_{pid_int}_{ch}", "")
+                    for ch in database.RESUMAO_TODAS_CHAVES
+                }
+                qtd_preenchidos_form = database.contar_campos_resumao(dados_form_atual)
+                st.caption(
+                    f"Completude do resumão: **{qtd_preenchidos_form} de 8** campos estruturados preenchidos "
+                    "(o campo livre é opcional e também entra no histórico de versões)."
+                )
+
+                ca_s1, ca_s2 = st.columns([2.2, 1.2])
+                with ca_s1:
+                    if st.button(
+                        "💾 Salvar Resumão (nova versão)",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"btn_salvar_resumao_{pid_int}",
+                    ):
+                        res_save = database.salvar_resumao(pid_int, dados_form_atual)
+                        if res_save.get("salvo"):
+                            st.session_state["_pront_resumao_nonce"] = nonce_res + 1
+                            st.toast(
+                                f"✅ Resumão salvo como versão v{res_save['versao']} ({res_save['campos_preenchidos']}/8 campos).",
+                                icon="📋",
+                            )
+                            st.rerun()
+                        elif res_save.get("motivo") == "sem_alteracoes":
+                            st.session_state["_pront_resumao_nonce"] = nonce_res + 1
+                            st.info("Nenhuma alteração em relação à última versão salva (nenhuma versão duplicada foi criada).")
+                            st.rerun()
+                        else:
+                            st.warning("Escreva em pelo menos um campo para salvar o primeiro Resumão.")
+                with ca_s2:
+                    st.button(
+                        "🗑️ Descartar rascunho",
+                        use_container_width=True,
+                        disabled=not tem_rascunho_pendente,
+                        key=f"btn_desc_draft_bot_{pid_int}",
+                        on_click=_cb_descartar_rascunho_resumao,
+                        args=(pid_int,),
+                    )
+
+        # ===================================================================
+        # SEÇÃO 2: SESSÕES (REGISTRO CURTO 4+1 CAMPOS & FALTA/CANCELAMENTO)
+        # ===================================================================
+        elif secao_pront == "Sessões":
+            pid_int = int(pac_pront_id)
+            ags_pac = database.listar_agendamentos(paciente_id=pid_int, incluir_aniversarios=False)
+            ags_pac_desc = list(reversed(ags_pac))
+            mapa_ags_pac = {int(a["id"]): a for a in ags_pac_desc}
+
+            ag_alvo_id = st.session_state.get("prontuario_agendamento_alvo_id")
+            if ag_alvo_id and int(ag_alvo_id) not in mapa_ags_pac:
+                ag_alvo_id = None
+                st.session_state.pop("prontuario_agendamento_alvo_id", None)
+
+            reg_edit_id = st.session_state.get("prontuario_registro_editar_id")
+            reg_edit_obj = database.obter_registro_sessao_por_id(int(reg_edit_id)) if reg_edit_id else None
+            if reg_edit_obj and int(reg_edit_obj.get("paciente_id") or 0) != pid_int:
+                reg_edit_obj = None
+                reg_edit_id = None
+                st.session_state.pop("prontuario_registro_editar_id", None)
+
+            # Evita duplicidade por agendamento: se já existir registro para o agendamento alvo, abre o existente
+            if reg_edit_obj is None and ag_alvo_id:
+                reg_exist_ag = database.obter_registro_sessao_por_agendamento(int(ag_alvo_id))
+                if reg_exist_ag:
+                    reg_edit_obj = reg_exist_ag
+                    reg_edit_id = int(reg_exist_ag["id"])
+                    st.session_state["prontuario_registro_editar_id"] = reg_edit_id
+
+            chave_rasc_sess = f"pac_{pid_int}_reg_{reg_edit_id or 0}_ag_{ag_alvo_id or 0}"
+            sess_nonce = int(st.session_state.get("_pront_sessao_nonce", 0))
+            rasc_sess = database.obter_rascunho_sessao(chave_rasc_sess)
+
+            if st.session_state.get("_pront_sessao_ctx_loaded") != (chave_rasc_sess, sess_nonce):
+                if rasc_sess:
+                    tipo_ini = rasc_sess.get("tipo_registro") or database.TIPO_REGISTRO_SESSAO
+                    dt_s_ini = database._parse_dt(rasc_sess.get("data_sessao")) if rasc_sess.get("data_sessao") else datetime.now()
+                    fonte_s = rasc_sess
+                elif reg_edit_obj:
+                    tipo_ini = reg_edit_obj.get("tipo_registro") or database.TIPO_REGISTRO_SESSAO
+                    dt_s_ini = database._parse_dt(reg_edit_obj.get("data_sessao"))
+                    fonte_s = reg_edit_obj
+                elif ag_alvo_id and int(ag_alvo_id) in mapa_ags_pac:
+                    ag_ref = mapa_ags_pac[int(ag_alvo_id)]
+                    tipo_ini = st.session_state.get("prontuario_tipo_alvo") or (
+                        database.TIPO_REGISTRO_FALTA
+                        if int(ag_ref.get("status_consulta") or 4) in (2, 3)
+                        else database.TIPO_REGISTRO_SESSAO
+                    )
+                    dt_s_ini = database._parse_dt(ag_ref.get("inicio_sessao"))
+                    fonte_s = {}
+                else:
+                    tipo_ini = st.session_state.get("prontuario_tipo_alvo") or database.TIPO_REGISTRO_SESSAO
+                    dt_s_ini = datetime.now()
+                    fonte_s = {}
+
+                st.session_state["psess_tipo"] = tipo_ini
+                st.session_state["psess_data"] = dt_s_ini.date()
+                st.session_state["psess_hora"] = dt_s_ini.time().replace(second=0, microsecond=0)
+                st.session_state["psess_o_que_apareceu_hoje"] = str(fonte_s.get("o_que_apareceu_hoje") or "")
+                st.session_state["psess_fala_ou_cena"] = str(fonte_s.get("fala_ou_cena") or "")
+                st.session_state["psess_como_eu_me_senti"] = str(fonte_s.get("como_eu_me_senti") or "")
+                st.session_state["psess_fio_proxima_sessao"] = str(fonte_s.get("fio_proxima_sessao") or "")
+                st.session_state["psess_anotacao_livre"] = str(fonte_s.get("anotacao_livre") or "")
+                st.session_state["psess_motivo_enquadre"] = str(fonte_s.get("motivo_enquadre") or "")
+                st.session_state["psess_supervisao"] = bool(int(fonte_s.get("levar_supervisao_terapia") or 0))
+                st.session_state["_pront_sessao_ctx_loaded"] = (chave_rasc_sess, sess_nonce)
+
+            def _cb_autosave_sessao(chave_cb: str, pid_cb: int, ag_cb: Optional[int], reg_cb: Optional[int]) -> None:
+                d_cb = st.session_state.get("psess_data") or date.today()
+                h_cb = st.session_state.get("psess_hora") or dt_time(9, 0)
+                dt_comb = datetime.combine(d_cb, h_cb).strftime("%Y-%m-%d %H:%M:%S")
+                database.salvar_rascunho_sessao(
+                    chave_cb,
+                    pid_cb,
+                    {
+                        "agendamento_id": ag_cb,
+                        "registro_id": reg_cb,
+                        "tipo_registro": st.session_state.get("psess_tipo", database.TIPO_REGISTRO_SESSAO),
+                        "data_sessao": dt_comb,
+                        "o_que_apareceu_hoje": st.session_state.get("psess_o_que_apareceu_hoje", ""),
+                        "fala_ou_cena": st.session_state.get("psess_fala_ou_cena", ""),
+                        "como_eu_me_senti": st.session_state.get("psess_como_eu_me_senti", ""),
+                        "fio_proxima_sessao": st.session_state.get("psess_fio_proxima_sessao", ""),
+                        "anotacao_livre": st.session_state.get("psess_anotacao_livre", ""),
+                        "motivo_enquadre": st.session_state.get("psess_motivo_enquadre", ""),
+                        "levar_supervisao_terapia": bool(st.session_state.get("psess_supervisao", False)),
+                    },
+                )
+
+            def _cb_descartar_rasc_sess(chave_cb: str) -> None:
+                database.descartar_rascunho_sessao(chave_cb)
+                st.session_state["_pront_sessao_nonce"] = int(st.session_state.get("_pront_sessao_nonce", 0)) + 1
+
+            def _cb_limpar_contexto_sessao() -> None:
+                st.session_state.pop("prontuario_agendamento_alvo_id", None)
+                st.session_state.pop("prontuario_registro_editar_id", None)
+                st.session_state.pop("prontuario_tipo_alvo", None)
+                st.session_state["_pront_sessao_nonce"] = int(st.session_state.get("_pront_sessao_nonce", 0)) + 1
+
+            with st.container(border=True):
+                if reg_edit_obj:
+                    st.subheader(f"✏️ Editando registro #{reg_edit_obj['id']} (v{reg_edit_obj.get('versao', 1)}) — {pac_atual_obj['nome']}")
+                else:
+                    st.subheader(f"📝 Novo Registro — {pac_atual_obj['nome']}")
+
+                if rasc_sess:
+                    cr_s1, cr_s2 = st.columns([3.5, 1.3])
+                    with cr_s1:
+                        st.info(
+                            f"📝 Rascunho automático recuperado ({formatar_datahora_br(rasc_sess.get('atualizado_em'))})."
+                        )
+                    with cr_s2:
+                        st.button(
+                            "🗑️ Descartar rascunho",
+                            key="btn_desc_rasc_sess",
+                            use_container_width=True,
+                            on_click=_cb_descartar_rasc_sess,
+                            args=(chave_rasc_sess,),
+                        )
+
+                # Vínculo opcional à agenda
+                opcoes_ag_vinc = [0] + list(mapa_ags_pac.keys())
+                ag_sel_default = int(ag_alvo_id) if ag_alvo_id else (int(reg_edit_obj["agendamento_id"]) if (reg_edit_obj and reg_edit_obj.get("agendamento_id") in mapa_ags_pac) else 0)
+                idx_ag_vinc = opcoes_ag_vinc.index(ag_sel_default) if ag_sel_default in opcoes_ag_vinc else 0
+
+                def _formatar_ag_opcao(aid_opt: int) -> str:
+                    if aid_opt == 0:
+                        return "Registro manual (sem vínculo à agenda)"
+                    ag_o = mapa_ags_pac[aid_opt]
+                    st_o = database.STATUS_CONSULTA_MAP.get(int(ag_o.get("status_consulta") or 4), "")
+                    reg_ja = database.obter_registro_sessao_por_agendamento(aid_opt)
+                    sufixo_ja = " [já registrado]" if reg_ja else ""
+                    return f"{formatar_datahora_br(ag_o['inicio_sessao'])} — {st_o}{sufixo_ja}"
+
+                cv1, cv2, cv3 = st.columns([2.4, 1.1, 1.0])
+                with cv1:
+                    ag_escolhido = st.selectbox(
+                        "🗓️ Vínculo com a Agenda (opcional):",
+                        options=opcoes_ag_vinc,
+                        index=idx_ag_vinc,
+                        format_func=_formatar_ag_opcao,
+                        key=f"sel_ag_vinc_{pid_int}_{sess_nonce}",
+                    )
+                    ag_final_id = int(ag_escolhido) if ag_escolhido > 0 else None
+                    if ag_final_id != ag_alvo_id and not reg_edit_obj:
+                        st.session_state["prontuario_agendamento_alvo_id"] = ag_final_id
+                        if ag_final_id and ag_final_id in mapa_ags_pac:
+                            st_ag_n = int(mapa_ags_pac[ag_final_id].get("status_consulta") or 4)
+                            st.session_state["prontuario_tipo_alvo"] = (
+                                database.TIPO_REGISTRO_FALTA if st_ag_n in (2, 3) else database.TIPO_REGISTRO_SESSAO
+                            )
+                        st.session_state.pop("_pront_sessao_ctx_loaded", None)
+                        st.rerun()
+
+                with cv2:
+                    data_sess_in = st.date_input(
+                        "📅 Data:",
+                        format="DD/MM/YYYY",
+                        key="psess_data",
+                        on_change=_cb_autosave_sessao,
+                        args=(chave_rasc_sess, pid_int, ag_final_id, reg_edit_id),
+                    )
+                with cv3:
+                    hora_sess_in = st.time_input(
+                        "⏰ Hora:",
+                        step=timedelta(minutes=15),
+                        key="psess_hora",
+                        on_change=_cb_autosave_sessao,
+                        args=(chave_rasc_sess, pid_int, ag_final_id, reg_edit_id),
+                    )
+
+                tipo_reg_sel = st.radio(
+                    "Tipo de anotação:",
+                    options=[database.TIPO_REGISTRO_SESSAO, database.TIPO_REGISTRO_FALTA],
+                    format_func=lambda t: (
+                        "🗣️ Registro curto da sessão (4 campos + anotação livre)"
+                        if t == database.TIPO_REGISTRO_SESSAO
+                        else "📌 Falta / cancelamento (anotação rápida)"
+                    ),
+                    horizontal=True,
+                    key="psess_tipo",
+                    on_change=_cb_autosave_sessao,
+                    args=(chave_rasc_sess, pid_int, ag_final_id, reg_edit_id),
+                )
+
+                if tipo_reg_sel == database.TIPO_REGISTRO_SESSAO:
+                    st.caption("5 minutinhos, logo depois • quatro linhas, sem literatura • salvar parcial sempre.")
+                    for campo_s in database.SESSAO_CAMPOS_ESTRUTURADOS:
+                        st.markdown(f"**{campo_s['titulo']}**")
+                        if campo_s["orientacao"]:
+                            st.caption(campo_s["orientacao"])
+                        st.text_area(
+                            campo_s["titulo"],
+                            height=80,
+                            label_visibility="collapsed",
+                            key=f"psess_{campo_s['chave']}",
+                            on_change=_cb_autosave_sessao,
+                            args=(chave_rasc_sess, pid_int, ag_final_id, reg_edit_id),
+                        )
+
+                    # Campo livre curto e sem orientação
+                    st.markdown(f"**{database.SESSAO_CAMPO_LIVRE['titulo']}**")
+                    st.text_area(
+                        database.SESSAO_CAMPO_LIVRE["titulo"],
+                        height=75,
+                        label_visibility="collapsed",
+                        key="psess_anotacao_livre",
+                        on_change=_cb_autosave_sessao,
+                        args=(chave_rasc_sess, pid_int, ag_final_id, reg_edit_id),
+                    )
+                else:
+                    st.caption("Anotação rápida de motivo/enquadre ligada à falta ou cancelamento (sem preencher os 4 campos da sessão).")
+                    st.markdown("**Motivo / enquadre**")
+                    st.text_area(
+                        "Motivo / enquadre",
+                        height=100,
+                        label_visibility="collapsed",
+                        key="psess_motivo_enquadre",
+                        on_change=_cb_autosave_sessao,
+                        args=(chave_rasc_sess, pid_int, ag_final_id, reg_edit_id),
+                    )
+
+                st.checkbox(
+                    "Levar para supervisão ou terapia",
+                    key="psess_supervisao",
+                    on_change=_cb_autosave_sessao,
+                    args=(chave_rasc_sess, pid_int, ag_final_id, reg_edit_id),
+                )
+
+                cb_s1, cb_s2 = st.columns([2.2, 1.2])
+                with cb_s1:
+                    lbl_btn_sess = "💾 Salvar alterações (nova versão)" if reg_edit_obj else "💾 Salvar registro"
+                    if st.button(lbl_btn_sess, type="primary", use_container_width=True, key="btn_save_sess_reg"):
+                        dt_sess_final = datetime.combine(data_sess_in, hora_sess_in)
+                        payload_sess = {
+                            "agendamento_id": ag_final_id,
+                            "tipo_registro": tipo_reg_sel,
+                            "data_sessao": dt_sess_final,
+                            "o_que_apareceu_hoje": st.session_state.get("psess_o_que_apareceu_hoje", ""),
+                            "fala_ou_cena": st.session_state.get("psess_fala_ou_cena", ""),
+                            "como_eu_me_senti": st.session_state.get("psess_como_eu_me_senti", ""),
+                            "fio_proxima_sessao": st.session_state.get("psess_fio_proxima_sessao", ""),
+                            "anotacao_livre": st.session_state.get("psess_anotacao_livre", ""),
+                            "motivo_enquadre": st.session_state.get("psess_motivo_enquadre", ""),
+                            "levar_supervisao_terapia": bool(st.session_state.get("psess_supervisao", False)),
+                        }
+                        res_s = database.salvar_registro_sessao(
+                            pid_int,
+                            payload_sess,
+                            registro_id=reg_edit_id,
+                            chave_rascunho=chave_rasc_sess,
+                        )
+                        if res_s.get("salvo"):
+                            _cb_limpar_contexto_sessao()
+                            st.toast(f"✅ Registro salvo (v{res_s['versao']})!", icon="📝")
+                            st.rerun()
+                        elif res_s.get("motivo") == "sem_alteracoes":
+                            st.info("Nenhuma alteração em relação à última versão deste registro.")
+                        else:
+                            st.warning("Preencha pelo menos um campo ou marque a opção antes de salvar.")
+                with cb_s2:
+                    if reg_edit_obj or ag_alvo_id:
+                        st.button(
+                            "Cancelar / Novo registro",
+                            use_container_width=True,
+                            key="btn_cancel_edit_sess",
+                            on_click=_cb_limpar_contexto_sessao,
+                        )
+
+            # Lista de registros do paciente com filtro de supervisão/terapia
+            with st.container(border=True):
+                cf_l1, cf_l2, cf_l3 = st.columns([2.2, 1.5, 1.5])
+                with cf_l1:
+                    st.subheader("📚 Registros de Sessões e Faltas")
+                with cf_l2:
+                    filtro_sup = st.checkbox(
+                        "🔎 Só 'levar para supervisão ou terapia'",
+                        value=False,
+                        key=f"chk_filtro_sup_{pid_int}",
+                    )
+                with cf_l3:
+                    filtro_tipo_s = st.selectbox(
+                        "Filtrar tipo:",
+                        options=["Todos", database.TIPO_REGISTRO_SESSAO, database.TIPO_REGISTRO_FALTA],
+                        format_func=lambda x: (
+                            "Todos"
+                            if x == "Todos"
+                            else ("Sessões" if x == database.TIPO_REGISTRO_SESSAO else "Faltas / Cancelamentos")
+                        ),
+                        label_visibility="collapsed",
+                        key=f"sel_filtro_tipo_s_{pid_int}",
+                    )
+
+                registros_lista = database.listar_registros_sessao(
+                    pid_int,
+                    apenas_supervisao=filtro_sup,
+                    tipo_registro=None if filtro_tipo_s == "Todos" else filtro_tipo_s,
+                )
+
+                if not registros_lista:
+                    st.caption("Nenhum registro encontrado para os filtros selecionados.")
+                else:
+                    def _cb_editar_reg(rid_alvo: int, ag_vinc_alvo: Optional[int]) -> None:
+                        st.session_state["prontuario_registro_editar_id"] = int(rid_alvo)
+                        st.session_state["prontuario_agendamento_alvo_id"] = int(ag_vinc_alvo) if ag_vinc_alvo else None
+                        st.session_state.pop("_pront_sessao_ctx_loaded", None)
+
+                    for reg in registros_lista:
+                        rid = int(reg["id"])
+                        eh_falta = reg.get("tipo_registro") == database.TIPO_REGISTRO_FALTA
+                        tipo_tag = "📌 Falta / Cancelamento" if eh_falta else "🗣️ Sessão"
+                        sup_tag = " • ⭐ Levar para supervisão/terapia" if int(reg.get("levar_supervisao_terapia") or 0) == 1 else ""
+                        vinc_tag = " • Vinculado à agenda" if reg.get("agendamento_id") else " • Registro manual"
+
+                        with st.container(border=True):
+                            ch1, ch2, ch3 = st.columns([3.4, 0.8, 0.8])
+                            with ch1:
+                                st.markdown(
+                                    f"**{tipo_tag}** — {formatar_datahora_br(reg.get('data_sessao'))} "
+                                    f"*(v{reg.get('versao', 1)}{vinc_tag}{sup_tag})*"
+                                )
+                            with ch2:
+                                st.button(
+                                    "✏️ Editar",
+                                    key=f"btn_ed_reg_{rid}",
+                                    use_container_width=True,
+                                    on_click=_cb_editar_reg,
+                                    args=(rid, reg.get("agendamento_id")),
+                                )
+                            with ch3:
+                                if st.button("🗑️ Excluir", key=f"btn_ask_del_reg_{rid}", use_container_width=True):
+                                    st.session_state["confirm_del_reg_sess_id"] = rid
+
+                            if st.session_state.get("confirm_del_reg_sess_id") == rid:
+                                st.warning("⚠️ Deseja excluir este registro e seu histórico de versões?")
+                                cd1, cd2, _ = st.columns([1, 1, 2])
+                                with cd1:
+                                    if st.button("Confirmar exclusão", type="primary", use_container_width=True, key=f"btn_yes_del_reg_{rid}"):
+                                        database.excluir_registro_sessao(rid)
+                                        st.session_state.pop("confirm_del_reg_sess_id", None)
+                                        if st.session_state.get("prontuario_registro_editar_id") == rid:
+                                            _cb_limpar_contexto_sessao()
+                                        st.toast("🗑️ Registro excluído.", icon="🗑️")
+                                        st.rerun()
+                                with cd2:
+                                    if st.button("Cancelar", use_container_width=True, key=f"btn_no_del_reg_{rid}"):
+                                        st.session_state.pop("confirm_del_reg_sess_id", None)
+                                        st.rerun()
+
+                            # Exibição estritamente em texto comum (sem unsafe_allow_html)
+                            if eh_falta:
+                                if (reg.get("motivo_enquadre") or "").strip():
+                                    st.caption("Motivo / enquadre")
+                                    st.text(reg["motivo_enquadre"])
+                            else:
+                                for campo_s in database.SESSAO_CAMPOS_ESTRUTURADOS:
+                                    val_s = (reg.get(campo_s["chave"]) or "").strip()
+                                    if val_s:
+                                        st.caption(campo_s["titulo"])
+                                        st.text(val_s)
+                                val_livre_s = (reg.get("anotacao_livre") or "").strip()
+                                if val_livre_s:
+                                    st.caption("Anotação livre")
+                                    st.text(val_livre_s)
+
+                            # Histórico de versões do registro de sessão (inclui Anotação livre)
+                            versoes_reg = database.listar_versoes_registro_sessao(rid)
+                            if len(versoes_reg) > 1:
+                                with st.expander(f"🕒 Histórico deste registro ({len(versoes_reg)} versões)", expanded=False):
+                                    for vr in versoes_reg:
+                                        st.markdown(f"**v{vr['versao']}** — {formatar_datahora_br(vr.get('criado_em'))}")
+                                        if vr.get("tipo_registro") == database.TIPO_REGISTRO_FALTA:
+                                            if (vr.get("motivo_enquadre") or "").strip():
+                                                st.caption("Motivo / enquadre")
+                                                st.text(vr["motivo_enquadre"])
+                                        else:
+                                            for campo_s in database.SESSAO_CAMPOS_ESTRUTURADOS:
+                                                vv = (vr.get(campo_s["chave"]) or "").strip()
+                                                if vv:
+                                                    st.caption(campo_s["titulo"])
+                                                    st.text(vv)
+                                            if (vr.get("anotacao_livre") or "").strip():
+                                                st.caption("Anotação livre")
+                                                st.text(vr["anotacao_livre"])
+                                        st.divider()
+
+        # ===================================================================
+        # SEÇÃO 3: HISTÓRICO DE VERSÕES DO RESUMÃO
+        # ===================================================================
+        elif secao_pront == "Histórico":
+            pid_int = int(pac_pront_id)
+            versoes_res = database.listar_versoes_resumao(pid_int)
+
+            def _cb_usar_versao_como_base(pid_cb: int, versao_obj: Dict[str, Any]) -> None:
+                dados_base = {ch: str(versao_obj.get(ch) or "") for ch in database.RESUMAO_TODAS_CHAVES}
+                database.salvar_rascunho_resumao(pid_cb, dados_base)
+                for ch, val in dados_base.items():
+                    st.session_state[f"resumao_{pid_cb}_{ch}"] = val
+                st.session_state["_pront_resumao_nonce"] = int(st.session_state.get("_pront_resumao_nonce", 0)) + 1
+                st.session_state["prontuario_secao_ativa"] = "Resumão"
+
+            with st.container(border=True):
+                st.subheader(f"🕒 Histórico de Versões do Resumão — {pac_atual_obj['nome']}")
+                st.caption(
+                    "Versões salvas em ordem decrescente. Clique em **Usar como base no editor** "
+                    "para carregar uma versão anterior como rascunho (sem salvar automaticamente)."
+                )
+
+                if not versoes_res:
+                    st.info("Nenhuma versão do Resumão foi salva ainda para este paciente.")
+                else:
+                    for ver in versoes_res:
+                        v_num = int(ver["versao"])
+                        v_dt = formatar_datahora_br(ver.get("criado_em"))
+                        v_qtd = int(ver.get("campos_preenchidos") or 0)
+                        tem_livre = bool((ver.get("o_que_nao_coube") or "").strip())
+                        suf_livre = " + campo livre" if tem_livre else ""
+
+                        with st.expander(f"v{v_num} — {v_dt} ({v_qtd}/8 campos{suf_livre})", expanded=(v_num == int(versoes_res[0]["versao"]))):
+                            st.button(
+                                "📋 Usar como base no editor",
+                                key=f"btn_hist_base_{ver['id']}",
+                                on_click=_cb_usar_versao_como_base,
+                                args=(pid_int, ver),
+                            )
+                            for campo_cfg in database.RESUMAO_CAMPOS_ESTRUTURADOS:
+                                txt_c = (ver.get(campo_cfg["chave"]) or "").strip()
+                                if txt_c:
+                                    st.markdown(f"**{campo_cfg['titulo']}**")
+                                    st.text(txt_c)
+                            txt_livre = (ver.get("o_que_nao_coube") or "").strip()
+                            if txt_livre:
+                                st.markdown(f"**{database.RESUMAO_CAMPO_LIVRE['titulo']}**")
+                                st.text(txt_livre)
+
+        # ===================================================================
+        # SEÇÃO 4: LEGADO (PRESERVADO + MIGRAÇÃO EXPLÍCITA + TRAVA SOMENTE LEITURA)
+        # ===================================================================
+        else:
+            pid_int = int(pac_pront_id)
+            estado_leg = database.obter_estado_prontuario(pid_int)
+            migrado_leg = int(estado_leg.get("migrado") or 0) == 1
+            bloqueado_leg = int(estado_leg.get("legado_somente_leitura") or 0) == 1
+            tem_resumao_leg = bool(database.obter_resumao_atual(pid_int))
+
+            with st.container(border=True):
+                st.subheader(f"🗄️ Prontuário Legado — {pac_atual_obj['nome']}")
+                st.caption(
+                    "O prontuário antigo (Queixa, Entrevista, Sessões) é preservado integralmente aqui, "
+                    "sem apagar nem converter nada automaticamente."
+                )
+
+                cl1, cl2 = st.columns([2.8, 1.8])
+                with cl1:
+                    if migrado_leg and bloqueado_leg:
+                        st.info(
+                            f"🔒 Paciente migrado em {formatar_datahora_br(estado_leg.get('migrado_em'))}. "
+                            "O legado está travado em **somente leitura**."
+                        )
+                    elif migrado_leg and not bloqueado_leg:
+                        st.warning(
+                            "🔓 Paciente migrado, mas o legado está **destravado temporariamente** para edição."
+                        )
+                    else:
+                        st.caption(
+                            "Paciente ainda não marcado como migrado. Quando terminar de montar o Resumão, "
+                            "você pode marcar como migrado para travar o legado em somente leitura."
+                        )
+                with cl2:
+                    if not migrado_leg:
+                        if st.button(
+                            "✅ Marcar como migrado e travar legado",
+                            type="primary",
+                            use_container_width=True,
+                            disabled=not tem_resumao_leg,
+                            help=(
+                                "Trava o prontuário legado em somente leitura após migração."
+                                if tem_resumao_leg
+                                else "Salve ao menos uma versão do Resumão antes de marcar o paciente como migrado."
+                            ),
+                            key=f"btn_migrar_pac_{pid_int}",
+                        ):
+                            try:
+                                database.marcar_paciente_migrado(pid_int)
+                                st.toast("🔒 Paciente migrado e legado travado em somente leitura.", icon="🔒")
+                                st.rerun()
+                            except ValueError as ex_m:
+                                st.warning(str(ex_m))
+                    elif bloqueado_leg:
+                        if st.button("🔓 Destravar legado", use_container_width=True, key=f"btn_unlock_leg_{pid_int}"):
+                            database.definir_trava_legado(pid_int, somente_leitura=False)
+                            st.toast("🔓 Legado destravado para edição.", icon="🔓")
+                            st.rerun()
+                    else:
+                        if st.button("🔒 Travar legado novamente", use_container_width=True, key=f"btn_lock_leg_{pid_int}"):
+                            database.definir_trava_legado(pid_int, somente_leitura=True)
+                            st.toast("🔒 Legado travado em somente leitura.", icon="🔒")
                             st.rerun()
 
-        paginas_pront = database.listar_prontuarios_paciente(int(pac_pront_id))
-        pac_atual_obj = mapa_p_pront[pac_pront_id]
+                if not bloqueado_leg:
+                    with st.popover("➕ Nova Página/Seção no Legado"):
+                        nome_nova_pag = st.text_input("Nome da seção:", placeholder="Ex: Evolução / Laudo", key=f"in_nova_pag_leg_{pid_int}")
+                        if st.button("Criar Seção", type="primary", use_container_width=True, key=f"btn_criar_pag_leg_{pid_int}"):
+                            if nome_nova_pag.strip():
+                                try:
+                                    database.criar_pagina_prontuario(pid_int, nome_nova_pag.strip())
+                                    st.toast(f"✅ Seção '{nome_nova_pag}' adicionada ao legado!", icon="📋")
+                                    st.rerun()
+                                except database.ProntuarioLegadoBloqueadoError as ex_bl:
+                                    st.error(f"🔒 {ex_bl}")
 
-        with st.container(border=True):
-            st.subheader(f"📂 Páginas do Prontuário — {pac_atual_obj['nome']}")
-
-            for pr in paginas_pront:
-                c_pag, c_resumo, c_btn = st.columns([1.5, 3.8, 1.2])
-                with c_pag:
-                    st.markdown(f"#### 📄 {pr['pagina']}")
-                with c_resumo:
-                    texto_limpo = re.sub(r"<[^>]+>", " ", pr.get("conteudo") or "").strip()
-                    if texto_limpo:
-                        previa = texto_limpo[:160] + ("..." if len(texto_limpo) > 160 else "")
-                        st.caption(previa)
-                    else:
-                        st.caption("*Sem anotações registradas nesta página.*")
-                with c_btn:
-                    if st.button("📝 Abrir / Editar", key=f"btn_open_pront_{pr['id']}", type="primary", use_container_width=True):
-                        modal_editar_prontuario(pr)
-                st.divider()
+                paginas_pront = database.listar_prontuarios_paciente(pid_int)
+                for pr in paginas_pront:
+                    c_pag, c_resumo, c_btn = st.columns([1.5, 3.8, 1.3])
+                    with c_pag:
+                        st.markdown(f"#### 📄 {pr['pagina']}")
+                    with c_resumo:
+                        texto_limpo = re.sub(r"<[^>]+>", " ", pr.get("conteudo") or "").strip()
+                        if texto_limpo:
+                            previa = texto_limpo[:160] + ("..." if len(texto_limpo) > 160 else "")
+                            st.caption(previa)
+                        else:
+                            st.caption("*Sem anotações registradas nesta página.*")
+                    with c_btn:
+                        lbl_btn_leg = "👁️ Visualizar (somente leitura)" if bloqueado_leg else "📝 Abrir / Editar"
+                        if st.button(
+                            lbl_btn_leg,
+                            key=f"btn_open_pront_{pr['id']}",
+                            type="secondary" if bloqueado_leg else "primary",
+                            use_container_width=True,
+                        ):
+                            modal_editar_prontuario(pr, somente_leitura=bloqueado_leg)
+                    st.divider()
 
 
 # ---------------------------------------------------------------------------

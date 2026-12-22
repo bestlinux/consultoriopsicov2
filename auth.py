@@ -1,74 +1,58 @@
 """
 Módulo de Autenticação para o Consultório Psico (Streamlit).
-Baseado na arquitetura do HqCatalog e nas credenciais do ApiConsultorio/ConsultorioUI.
+Fail-closed: exige APP_PASSWORD configurada em ambiente ou st.secrets, sem senhas hardcoded.
 """
 
-import os
+import hmac
 import time
-import hashlib
-import streamlit as st
-from typing import Tuple, Optional
-import database
+from typing import Optional, Tuple
 
-USUARIO_FIXO_LOGIN = "aparecidagago@gmail.com"
+import streamlit as st
+
+import config
+
 SESSION_TIMEOUT_SECONDS = 4 * 60 * 60  # 4 horas
 
 
-def _hash_senha(senha: str) -> str:
-    return hashlib.sha256(senha.encode("utf-8")).hexdigest()
+def obter_usuario_login() -> str:
+    """Retorna o usuário fixado para exibição/login na tela de autenticação."""
+    return config.get_app_username()
 
 
-def obter_credenciais_configuradas() -> Tuple[str, str]:
+def obter_credenciais_configuradas() -> Tuple[str, Optional[str]]:
     """
-    Retorna o usuário e a senha esperados do ambiente (.env) ou dos secrets do Streamlit.
-    Padrão de fallback: aparecidagago@gmail.com / 200314Amor@ (e também aceita admin / admin123).
+    Retorna (usuario, senha) lidos de variáveis de ambiente ou st.secrets.
+    Sem fallback de senha embutida: retorna None se APP_PASSWORD não estiver configurada.
     """
-    usuario_padrao = "aparecidagago@gmail.com"
-    senha_padrao = "200314Amor@"
+    return config.get_app_username(), config.get_app_password()
 
-    usuario = os.getenv("APP_USERNAME")
-    senha = os.getenv("APP_PASSWORD")
 
-    try:
-        if hasattr(st, "secrets"):
-            if not usuario and "APP_USERNAME" in st.secrets:
-                usuario = st.secrets["APP_USERNAME"]
-            if not senha and "APP_PASSWORD" in st.secrets:
-                senha = st.secrets["APP_PASSWORD"]
-    except Exception:
-        pass
-
-    return usuario or usuario_padrao, senha or senha_padrao
+def autenticacao_configurada() -> bool:
+    """Indica se APP_PASSWORD está configurada corretamente."""
+    _, senha = obter_credenciais_configuradas()
+    return bool(senha)
 
 
 def verificar_credenciais(usuario_digitado: str, senha_digitada: str) -> Tuple[bool, Optional[str]]:
     """
-    Verifica se o usuário e senha digitados correspondem às credenciais configuradas
-    ou a um usuário cadastrado na tabela `usuarios` do SQLite.
-    Retorna (autenticado: bool, nome_exibicao: str | None).
+    Verifica credenciais em tempo constante contra APP_USERNAME / APP_PASSWORD configurados.
+    Falha fechado (retorna False) se APP_PASSWORD não estiver configurada.
     """
-    u_clean = usuario_digitado.strip().lower()
     usuario_esperado, senha_esperada = obter_credenciais_configuradas()
+    if not senha_esperada:
+        return False, None
 
-    # 1. Credenciais principais (.env ou Dra. Aparecida)
-    if u_clean == usuario_esperado.strip().lower() and senha_digitada == senha_esperada:
-        return True, usuario_digitado.strip()
+    if not usuario_digitado or not senha_digitada:
+        return False, None
 
-    # 2. Credenciais padrão da Dra. Aparecida (caso .env tenha sido alterado para outro)
-    if u_clean in ("aparecidagago@gmail.com", "aparecida") and senha_digitada == "200314Amor@":
-        return True, "aparecidagago@gmail.com"
+    u_clean = usuario_digitado.strip().lower()
+    u_expected = usuario_esperado.strip().lower()
 
-    # 3. Fallback admin padrão (estilo HqCatalog)
-    if u_clean == "admin" and senha_digitada == "admin123":
-        return True, "admin"
+    usuario_ok = hmac.compare_digest(u_clean.encode("utf-8"), u_expected.encode("utf-8"))
+    senha_ok = hmac.compare_digest(senha_digitada.encode("utf-8"), senha_esperada.encode("utf-8"))
 
-    # 4. Verifica no banco SQLite (tabela usuarios)
-    try:
-        user_db = database.autenticar_usuario_db(u_clean, senha_digitada)
-        if user_db:
-            return True, user_db.get("email") or user_db.get("nome") or usuario_digitado.strip()
-    except Exception:
-        pass
+    if usuario_ok and senha_ok:
+        return True, usuario_esperado
 
     return False, None
 
@@ -86,7 +70,10 @@ def fazer_logout() -> None:
 
 
 def render_login_screen() -> None:
-    """Renderiza a tela de login inspirada no ConsultorioUI (Login.razor) e HqCatalog."""
+    """Renderiza a tela de login com usuário fixado e falha fechada sem APP_PASSWORD."""
+    usuario_fixo = obter_usuario_login()
+    configurado = autenticacao_configurada()
+
     st.markdown(
         """
         <style>
@@ -134,33 +121,49 @@ def render_login_screen() -> None:
 
         with st.container(border=True):
             st.subheader("🔐 Login")
-            if st.session_state.get("auth_expired_msg"):
+            if not configurado:
+                st.error(
+                    "🔒 Sistema indisponível por configuração de segurança: "
+                    "defina `APP_PASSWORD` nas variáveis de ambiente (`.env`) ou em `st.secrets`."
+                )
+            elif st.session_state.get("auth_expired_msg"):
                 st.warning("⏳ Sua sessão expirou após 4 horas. Por favor, faça login novamente.")
+
             with st.form("form_login_app", clear_on_submit=False):
-                usuario_input = st.text_input(
+                st.text_input(
                     "📧 E-mail ou Usuário:",
-                    value=USUARIO_FIXO_LOGIN,
+                    value=usuario_fixo,
                     disabled=True,
                 )
                 senha_input = st.text_input(
                     "🔑 Senha:",
                     type="password",
                     placeholder="Digite sua senha",
+                    disabled=not configurado,
                 )
-                lembrar = st.checkbox("Lembrar sessão (expira em 4h)", value=True)
+                lembrar = st.checkbox(
+                    "Lembrar sessão (expira em 4h)",
+                    value=True,
+                    disabled=not configurado,
+                )
 
                 btn_login = st.form_submit_button(
-                    "🚀 Entrar no Sistema", type="primary", use_container_width=True
+                    "🚀 Entrar no Sistema",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not configurado,
                 )
 
                 if btn_login:
-                    if not senha_input:
+                    if not configurado:
+                        st.error("❌ APP_PASSWORD não configurada.")
+                    elif not senha_input:
                         st.warning("⚠️ Por favor, digite a senha.")
                     else:
-                        ok, user_label = verificar_credenciais(USUARIO_FIXO_LOGIN, senha_input)
+                        ok, user_label = verificar_credenciais(usuario_fixo, senha_input)
                         if ok:
                             st.session_state["authenticated"] = True
-                            st.session_state["logged_user"] = user_label or USUARIO_FIXO_LOGIN
+                            st.session_state["logged_user"] = user_label or usuario_fixo
                             st.session_state["remember_me"] = lembrar
                             st.session_state["auth_expires_at"] = time.time() + SESSION_TIMEOUT_SECONDS
                             st.session_state["auth_expired_msg"] = False
@@ -180,11 +183,15 @@ def render_login_screen() -> None:
 def verificar_autenticacao() -> bool:
     """
     Controla o fluxo de autenticação com expiração automática após 4 horas.
-    Se o usuário estiver autenticado e dentro do prazo, retorna True e permite continuar.
-    Caso contrário, exibe a tela de login e bloqueia a renderização do restante do app.
+    Falha fechado se APP_PASSWORD não estiver configurada.
     """
     if "authenticated" not in st.session_state:
         st.session_state["authenticated"] = False
+
+    if not autenticacao_configurada():
+        st.session_state["authenticated"] = False
+        st.session_state["logged_user"] = None
+        st.session_state["auth_expires_at"] = None
 
     if st.session_state["authenticated"]:
         expires_at = st.session_state.get("auth_expires_at")
